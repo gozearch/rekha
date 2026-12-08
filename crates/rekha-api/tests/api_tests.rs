@@ -21,7 +21,6 @@ fn test_app(api_key: Option<String>) -> (TempDir, TestServer) {
             tenant: "default_tenant".into(),
             database: "default_database".into(),
             api_key,
-            cluster_secret: None,
             pepper: Vec::new(),
             allow_open_mode: true,
         },
@@ -182,6 +181,43 @@ async fn delete_collection() {
 // ---------------------------------------------------------------------------
 // Add / Upsert / Update / Delete / Get / Count / Query
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn get_without_ids_lists_the_collection() {
+    let (_dir, server) = test_app_no_auth();
+    let created = create_collection(&server, "listing", 3).await;
+    let id = collection_id(&created);
+
+    let resp = server
+        .post(&format!("/api/v2/collections/{id}/add"))
+        .json(&serde_json::json!({
+            "ids": ["a", "b", "c"],
+            "embeddings": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "documents": ["doc a", "doc b", "doc c"]
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 200);
+
+    // `ids: []` with no filter means "list this collection". This used to
+    // return an empty vector, which made `records` and offset/limit browsing
+    // silently show nothing.
+    let resp = server
+        .post(&format!("/api/v2/collections/{id}/get"))
+        .json(&serde_json::json!({"limit": 2, "offset": 0, "include": ["documents"]}))
+        .await;
+    assert_eq!(resp.status_code(), 200);
+    let v: serde_json::Value = resp.json();
+    assert_eq!(v["ids"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(v["documents"].as_array().unwrap().len(), 2, "{v}");
+
+    let resp = server
+        .post(&format!("/api/v2/collections/{id}/get"))
+        .json(&serde_json::json!({"offset": 0}))
+        .await;
+    assert_eq!(resp.status_code(), 200);
+    let v: serde_json::Value = resp.json();
+    assert_eq!(v["ids"].as_array().unwrap().len(), 3, "{v}");
+}
 
 #[tokio::test]
 async fn add_and_count() {

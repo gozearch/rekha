@@ -150,6 +150,22 @@ impl ShardCluster {
         self.ensured.lock().insert((collection, shard));
     }
 
+    /// Forget every collection this process had ensured for `shard`.
+    ///
+    /// The cache records that a *logger instance* was told about a collection.
+    /// A group that is dropped and recreated from a different log is a new
+    /// instance: keeping the old entry would make the next write skip
+    /// `AddCollection`, so the recreated group would never materialize the
+    /// collection and every local write would fail as `NotReplica`.
+    pub fn forget_ensured(&self, shard: ShardId) {
+        self.ensured.lock().retain(|(_, s)| *s != shard);
+    }
+
+    /// Forget a deleted collection across every shard group.
+    pub fn forget_collection(&self, collection: Uuid) {
+        self.ensured.lock().retain(|(id, _)| *id != collection);
+    }
+
     /// Check whether a 2PC transaction has been committed globally.
     pub fn is_tx_committed(&self, tx_id: &Uuid) -> bool {
         self.committed_txs.read().contains(tx_id)

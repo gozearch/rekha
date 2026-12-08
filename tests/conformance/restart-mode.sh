@@ -50,8 +50,8 @@ uv run --no-project --with "$CLIENT" \
 
 stop_server
 
-REKHA_API_KEY="$KEY" "$BIN" serve \
-  --data-dir "$DATA_DIR" --host 127.0.0.1 --port "$PORT" \
+REKHA_API_KEY="$KEY" "$BIN" init \
+  --data-dir "$DATA_DIR" --port "$PORT" \
   > "$LOG" 2>&1 &
 echo $! > "$PIDFILE"
 

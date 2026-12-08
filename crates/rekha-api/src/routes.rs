@@ -38,7 +38,14 @@ pub(crate) fn public_routes() -> Router<Arc<AppState>> {
         .route(
             "/api/v2/tenants/{tenant}/databases/{name}",
             get(get_database),
-        );
+        )
+        // Cluster administration is operator-facing. It lives on the public
+        // API behind RBAC; the internal listener keeps the same handlers for
+        // forwarding and for mTLS-only access.
+        .route("/api/v2/cluster/membership", get(raft_membership))
+        .route("/api/v2/cluster/placement", get(raft_placement))
+        .route("/api/v2/cluster/add_learner", post(raft_add_learner))
+        .route("/api/v2/cluster/remove_member", post(raft_remove_member));
     public
         .merge(chroma::chroma_router())
         .merge(auth_routes::auth_router())
@@ -49,6 +56,7 @@ pub(crate) fn cluster_admin_routes() -> Router<Arc<AppState>> {
         .route("/internal/cluster/membership", get(raft_membership))
         .route("/internal/cluster/placement", get(raft_placement))
         .route("/internal/cluster/add_learner", post(raft_add_learner))
+        .route("/internal/cluster/join", post(raft_join))
         .route("/internal/cluster/remove_member", post(raft_remove_member))
 }
 
@@ -115,22 +123,64 @@ pub(crate) fn internal_routes() -> Router<Arc<AppState>> {
 /// Combined router for single-listener deployments.
 ///
 /// Public and internal routes carry **separate** authentication layers:
-/// public routes use RBAC ([`middleware::auth`]), internal routes use the
-/// cluster secret ([`middleware::internal_auth`]). Applying the public layer
-/// to everything meant an internal RPC had to hold a valid *API key* as well
-/// as the cluster secret — so `REKHA_CLUSTER_SECRET` alone was not enough and a
-/// clustered node could not talk to its peers once RBAC users existed.
+/// public routes use RBAC ([`middleware::auth`]), internal routes require a
+/// transport credential ([`middleware::internal_auth`]): a client certificate
+/// signed by the cluster CA, or a loopback-only bind. Applying the public layer
+/// to everything meant an internal RPC had to hold a valid *API key* as well,
+/// so a clustered node could not talk to its peers once RBAC users existed.
 pub fn router(app_state: Arc<AppState>) -> Router {
     let public = public_routes()
         .layer(axum::middleware::from_fn_with_state(
             app_state.clone(),
             leadership::require_leader,
         ))
-        .layer(axum::middleware::from_fn(middleware::auth));
+        .layer(axum::middleware::from_fn(middleware::auth))
+        // Merged after authentication so the static shell is reachable without
+        // a key while every `/api/v2/...` route remains behind RBAC. Merging
+        // it before the layer would have put assets behind the same auth table,
+        // which classifies unknown paths as 404.
+        .merge(ui::ui_router());
     let internal = internal_routes().layer(axum::middleware::from_fn(middleware::internal_auth));
     public
         .merge(internal)
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+                    tracing::debug_span!(
+                        target: "rekha_api::http",
+                        "http",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                    )
+                })
+                .on_response(
+                    |response: &axum::http::Response<axum::body::Body>,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        // 5xx responses are classified as failures and logged
+                        // once by `on_failure`; logging them here too would
+                        // duplicate every server error.
+                        tracing::debug!(
+                            target: "rekha_api::http",
+                            status = response.status().as_u16(),
+                            latency_ms = latency.as_millis(),
+                            "request"
+                        );
+                    },
+                )
+                .on_failure(
+                    |failure: tower_http::classify::ServerErrorsFailureClass,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        tracing::error!(
+                            target: "rekha_api::http",
+                            failure = %failure,
+                            latency_ms = latency.as_millis(),
+                            "request failed"
+                        );
+                    },
+                ),
+        )
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             32 * 1024 * 1024,
         ))
@@ -138,11 +188,10 @@ pub fn router(app_state: Arc<AppState>) -> Router {
         .with_state(app_state)
 }
 
-/// Public API router (collections, health, tenants, Chroma compat, and
-/// cluster-secret-authenticated membership management).
-/// Intended for the public listener.
+/// Public API router (collections, health, tenants, Chroma compat, and the
+/// RBAC-protected cluster administration surface).
 pub fn public_router(app_state: Arc<AppState>) -> Router {
-    let public = public_routes()
+    let api = public_routes()
         // Inner layer: runs after authentication, so an unauthenticated write
         // is rejected as 401 rather than being told where the leader is.
         .layer(axum::middleware::from_fn_with_state(
@@ -150,11 +199,49 @@ pub fn public_router(app_state: Arc<AppState>) -> Router {
             leadership::require_leader,
         ))
         .layer(axum::middleware::from_fn(middleware::auth));
-    let cluster_admin =
-        cluster_admin_routes().layer(axum::middleware::from_fn(middleware::internal_auth));
-    public
-        .merge(cluster_admin)
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+    api
+        // The operator UI is static and contains no credentials. It is merged
+        // after the auth layer so it can be reached before a key is entered;
+        // it still calls the authenticated API for every operation.
+        .merge(ui::ui_router())
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+                    tracing::debug_span!(
+                        target: "rekha_api::http",
+                        "http",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                    )
+                })
+                .on_response(
+                    |response: &axum::http::Response<axum::body::Body>,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        // 5xx responses are classified as failures and logged
+                        // once by `on_failure`; logging them here too would
+                        // duplicate every server error.
+                        tracing::debug!(
+                            target: "rekha_api::http",
+                            status = response.status().as_u16(),
+                            latency_ms = latency.as_millis(),
+                            "request"
+                        );
+                    },
+                )
+                .on_failure(
+                    |failure: tower_http::classify::ServerErrorsFailureClass,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        tracing::error!(
+                            target: "rekha_api::http",
+                            failure = %failure,
+                            latency_ms = latency.as_millis(),
+                            "request failed"
+                        );
+                    },
+                ),
+        )
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             32 * 1024 * 1024,
         ))
@@ -168,7 +255,44 @@ pub fn internal_router(app_state: Arc<AppState>) -> Router {
     internal_routes()
         .route("/health", get(health_handler))
         .layer(axum::middleware::from_fn(middleware::internal_auth))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(
+            tower_http::trace::TraceLayer::new_for_http()
+                .make_span_with(|request: &axum::http::Request<axum::body::Body>| {
+                    tracing::debug_span!(
+                        target: "rekha_api::http",
+                        "http",
+                        method = %request.method(),
+                        path = %request.uri().path(),
+                    )
+                })
+                .on_response(
+                    |response: &axum::http::Response<axum::body::Body>,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        // 5xx responses are classified as failures and logged
+                        // once by `on_failure`; logging them here too would
+                        // duplicate every server error.
+                        tracing::debug!(
+                            target: "rekha_api::http",
+                            status = response.status().as_u16(),
+                            latency_ms = latency.as_millis(),
+                            "request"
+                        );
+                    },
+                )
+                .on_failure(
+                    |failure: tower_http::classify::ServerErrorsFailureClass,
+                     latency: std::time::Duration,
+                     _span: &tracing::Span| {
+                        tracing::error!(
+                            target: "rekha_api::http",
+                            failure = %failure,
+                            latency_ms = latency.as_millis(),
+                            "request failed"
+                        );
+                    },
+                ),
+        )
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
             32 * 1024 * 1024,
         ))

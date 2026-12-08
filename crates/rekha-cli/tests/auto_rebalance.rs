@@ -62,20 +62,11 @@ async fn auto_rebalancer_promotes_learner_to_voter() {
     let join_port = free_port();
     let joining = spawn_joining_node(&join_dir, join_port, JOINING_ID, &url);
 
-    // Admit as learner
-    let addr = format!("127.0.0.1:{join_port}");
-    let (code, _stdout, stderr) = rekha(
-        &[
-            "membership",
-            "add",
-            "--node-id",
-            &JOINING_ID.to_string(),
-            "--addr",
-            &addr,
-        ],
-        &url,
-    );
-    assert_eq!(code, 0, "admitting learner: {stderr}");
+    // `join` admits the node as a learner itself; the address it registers is
+    // its advertised *internal* listener. An explicit `membership add` here
+    // would use the public port and send Raft AppendEntries to a listener that
+    // does not expose the Raft routes (HTTP 404), so readiness would never
+    // arrive.
     wait_ready(std::slice::from_ref(&joining)).await;
 
     // Wait for the background reconciler to automatically promote the

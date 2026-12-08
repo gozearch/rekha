@@ -45,7 +45,6 @@ fn test_app_rbac() -> (TempDir, TestServer, String) {
             tenant: "default_tenant".into(),
             database: "default_database".into(),
             api_key: None,
-            cluster_secret: None,
             pepper: Vec::new(),
             allow_open_mode: true,
         },

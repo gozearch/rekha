@@ -7,3 +7,10 @@ docs/
 *.rs.bk
 .DS_Store
 rekha-data/
+tmp/
+certs/
+logs/
+bench/
+charts/
+tests/
+podman/

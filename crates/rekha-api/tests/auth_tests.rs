@@ -39,7 +39,6 @@ fn test_app_rbac() -> (TempDir, TestServer, String) {
             tenant: "default_tenant".into(),
             database: "default_database".into(),
             api_key: None,
-            cluster_secret: None,
             pepper: Vec::new(),
             allow_open_mode: true,
         },
@@ -306,45 +305,13 @@ async fn rbac_whoami() {
 }
 
 #[tokio::test]
-async fn rbac_internal_secret() {
+async fn internal_routes_require_transport_auth_not_a_header() {
+    // A plaintext, non-loopback internal listener fails closed, and an invented
+    // `x-rekha-cluster-secret` header is not a credential.
     let dir = TempDir::new().unwrap();
-    let catalog = Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).unwrap());
-    catalog.ensure_builtin_roles().unwrap();
-    let storage = Arc::new(LocalStorage::new(dir.path().join("objects")));
-    let wal_dir = dir.path().join("wal");
-    std::fs::create_dir_all(&wal_dir).unwrap();
-    let engine =
-        Arc::new(Engine::open(catalog, storage, &wal_dir, EngineConfig::default()).unwrap());
-    let state = Arc::new(AppState::new(
-        engine,
-        None,
-        ServerConfig {
-            tenant: "default_tenant".into(),
-            database: "default_database".into(),
-            api_key: None,
-            cluster_secret: Some("s3cr3t".into()),
-            pepper: Vec::new(),
-            allow_open_mode: true,
-        },
-    ));
-    let app = rekha_api::internal_router(state);
-    let server = TestServer::new(app);
-
-    // No secret -> 401
+    let server = TestServer::new(rekha_api::internal_router(Arc::new(open_state(&dir))));
     let resp = server.get("/internal/raft/membership").await;
     assert_eq!(resp.status_code(), 401);
-
-    // Wrong secret -> 401
-    let resp = server
-        .get("/internal/raft/membership")
-        .add_header(
-            axum::http::HeaderName::from_static("x-rekha-cluster-secret"),
-            axum::http::HeaderValue::from_static("wrong"),
-        )
-        .await;
-    assert_eq!(resp.status_code(), 401);
-
-    // Correct secret -> 200 or 503 (no raft, but auth passes, then handler returns 503)
     let resp = server
         .get("/internal/raft/membership")
         .add_header(
@@ -352,7 +319,15 @@ async fn rbac_internal_secret() {
             axum::http::HeaderValue::from_static("s3cr3t"),
         )
         .await;
-    // Membership handler returns 503 when no raft, but not 401
+    assert_eq!(resp.status_code(), 401);
+
+    // A loopback listener is the local-only transport credential. The handler
+    // then reports no raft, which is a 503 — anything but 401 means auth passed.
+    let dir2 = TempDir::new().unwrap();
+    let server2 = TestServer::new(rekha_api::internal_router(Arc::new(
+        open_state(&dir2).with_internal_loopback(true),
+    )));
+    let resp = server2.get("/internal/raft/membership").await;
     assert_ne!(resp.status_code(), 401);
 }
 
@@ -389,7 +364,6 @@ async fn bootstrap_key_authenticates_with_pepper() {
             tenant: "default_tenant".into(),
             database: "default_database".into(),
             api_key: None,
-            cluster_secret: None,
             pepper,
             allow_open_mode: false,
         },
@@ -412,78 +386,55 @@ async fn bootstrap_key_authenticates_with_pepper() {
     assert_eq!(body["user_name"], "admin");
 }
 
-/// Build an `AppState` with a chosen cluster secret (no RBAC users).
-fn open_state(dir: &TempDir, cluster_secret: Option<&str>) -> Arc<AppState> {
+/// Build an `AppState` with no RBAC users and no transport credential.
+fn open_state(dir: &TempDir) -> AppState {
     let catalog = Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).unwrap());
     let storage = Arc::new(LocalStorage::new(dir.path().join("objects")));
     let wal_dir = dir.path().join("wal");
     std::fs::create_dir_all(&wal_dir).unwrap();
     let engine =
         Arc::new(Engine::open(catalog, storage, &wal_dir, EngineConfig::default()).unwrap());
-    Arc::new(AppState::new(
+    AppState::new(
         engine,
         None,
         ServerConfig {
             tenant: "default_tenant".into(),
             database: "default_database".into(),
             api_key: None,
-            cluster_secret: cluster_secret.map(str::to_owned),
             pepper: Vec::new(),
             allow_open_mode: true,
         },
-    ))
+    )
 }
 
-/// The combined single-listener router must not expose cluster internals.
-///
-/// It used to mount `/internal/*` behind only the public RBAC layer, so any
-/// authenticated user could drive Raft or pull collection WAL deltas. Internal
-/// routes now additionally require the cluster secret and fail closed when none
-/// is configured.
+/// Internal routes have no per-request credential: they authenticate at the
+/// transport layer (mTLS) or because the listener is loopback-only. Anything
+/// else must fail closed.
 #[tokio::test]
-async fn combined_router_requires_cluster_secret_for_internal_routes() {
-    let secret_header = || {
-        (
-            axum::http::HeaderName::from_static("x-rekha-cluster-secret"),
-            axum::http::HeaderValue::from_static("s3cr3t"),
-        )
-    };
-
-    // Secret configured.
+async fn internal_routes_fail_closed_without_transport_auth() {
     let dir = TempDir::new().unwrap();
-    let server = TestServer::new(router(open_state(&dir, Some("s3cr3t"))));
-
+    let server = TestServer::new(router(Arc::new(open_state(&dir))));
     let resp = server.get("/internal/raft/membership").await;
     assert_eq!(
         resp.status_code(),
         401,
-        "internal route reachable without the cluster secret"
+        "internal routes must fail closed on a plaintext, non-loopback listener"
     );
 
-    let (k, v) = secret_header();
-    let resp = server
-        .get("/internal/raft/membership")
-        .add_header(k, v)
-        .await;
+    let dir2 = TempDir::new().unwrap();
+    let server2 = TestServer::new(router(Arc::new(
+        open_state(&dir2).with_internal_loopback(true),
+    )));
+    let resp = server2.get("/internal/raft/membership").await;
     assert_ne!(
         resp.status_code(),
         401,
-        "the configured cluster secret should be accepted"
-    );
-
-    // No secret configured: must fail closed rather than allow through.
-    let dir2 = TempDir::new().unwrap();
-    let server2 = TestServer::new(router(open_state(&dir2, None)));
-    let resp = server2.get("/internal/raft/membership").await;
-    assert_eq!(
-        resp.status_code(),
-        401,
-        "internal routes must fail closed when no cluster secret is configured"
+        "a loopback internal listener must accept internal routes"
     );
 }
 
-/// Build an `AppState` that has BOTH RBAC users and a cluster secret.
-fn rbac_state_with_secret(dir: &TempDir, cluster_secret: Option<&str>) -> (Arc<AppState>, String) {
+/// Build an `AppState` that has RBAC users and no transport credential.
+fn rbac_state(dir: &TempDir) -> (AppState, String) {
     let catalog = Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).unwrap());
     catalog.ensure_builtin_roles().unwrap();
     let super_key = generate_api_key();
@@ -505,65 +456,39 @@ fn rbac_state_with_secret(dir: &TempDir, cluster_secret: Option<&str>) -> (Arc<A
     std::fs::create_dir_all(&wal_dir).unwrap();
     let engine =
         Arc::new(Engine::open(catalog, storage, &wal_dir, EngineConfig::default()).unwrap());
-    let state = Arc::new(AppState::new(
+    let state = AppState::new(
         engine,
         None,
         ServerConfig {
             tenant: "default_tenant".into(),
             database: "default_database".into(),
             api_key: None,
-            cluster_secret: cluster_secret.map(str::to_owned),
             pepper: Vec::new(),
             allow_open_mode: false,
         },
-    ));
+    );
     (state, super_key)
 }
 
-/// Internal RPCs authenticate with the cluster secret, not an API key.
+/// Internal RPCs authenticate at the transport layer, never with an API key.
 ///
-/// The combined router applied the public RBAC middleware to `/internal/*` as
-/// well, so once RBAC users existed every peer RPC was rejected unless it also
-/// carried a valid API key — and the Raft/WAL clients only send the cluster
-/// secret. A cluster therefore could not form after the first user was created.
+/// Once RBAC users exist, a peer RPC still must not need an API key: the Raft
+/// and WAL clients carry no user credential, only the mTLS identity (or the
+/// loopback bind). Public routes keep requiring RBAC.
 #[tokio::test]
-async fn internal_routes_use_cluster_secret_while_rbac_is_active() {
+async fn internal_routes_use_transport_auth_while_rbac_is_active() {
     let dir = TempDir::new().unwrap();
-    let (state, super_key) = rbac_state_with_secret(&dir, Some("s3cr3t"));
-    let server = TestServer::new(router(state));
+    let (state, super_key) = rbac_state(&dir);
+    let server = TestServer::new(router(Arc::new(state.with_internal_loopback(true))));
 
-    let secret = (
-        axum::http::HeaderName::from_static("x-rekha-cluster-secret"),
-        axum::http::HeaderValue::from_static("s3cr3t"),
-    );
-
-    // Cluster secret alone: accepted (the handler then reports no raft, which is
-    // a 503 — anything but 401/403 means authentication passed).
-    let resp = server
-        .get("/internal/raft/membership")
-        .add_header(secret.0.clone(), secret.1.clone())
-        .await;
+    // Loopback internal listener: accepted (the handler then reports no raft,
+    // which is a 503 — anything but 401/403 means authentication passed).
+    let resp = server.get("/internal/raft/membership").await;
     assert!(
         resp.status_code() != 401 && resp.status_code() != 403,
-        "cluster secret alone must authenticate internal routes, got {}",
+        "a loopback internal listener must accept internal routes, got {}",
         resp.status_code()
     );
-
-    // An API key is not a substitute for the cluster secret.
-    let (k, v) = api_key_header(&super_key);
-    let resp = server
-        .get("/internal/raft/membership")
-        .add_header(k, v)
-        .await;
-    assert_eq!(
-        resp.status_code(),
-        401,
-        "a user API key must not reach internal routes"
-    );
-
-    // No credentials at all.
-    let resp = server.get("/internal/raft/membership").await;
-    assert_eq!(resp.status_code(), 401);
 
     // Public routes still require RBAC.
     let resp = server.get("/api/v2/auth/whoami").await;
@@ -572,35 +497,39 @@ async fn internal_routes_use_cluster_secret_while_rbac_is_active() {
         401,
         "public routes must still require authentication"
     );
-}
+    let (k, v) = api_key_header(&super_key);
+    let resp = server.get("/api/v2/auth/whoami").add_header(k, v).await;
+    assert_eq!(resp.status_code(), 200);
 
-/// An empty cluster secret must not authenticate anything.
-///
-/// `Some("")` used to compare equal to a request that sent no header at all,
-/// silently turning internal routes into open endpoints.
-#[tokio::test]
-async fn empty_cluster_secret_fails_closed() {
-    let dir = TempDir::new().unwrap();
-    let server = TestServer::new(router(open_state(&dir, Some(""))));
-
-    let resp = server.get("/internal/raft/membership").await;
-    assert_eq!(
-        resp.status_code(),
-        401,
-        "an empty cluster secret must not authenticate a header-less request"
-    );
-
-    let resp = server
+    // A user API key is not a transport credential: on a non-loopback,
+    // non-TLS node the internal routes stay closed even with a valid key.
+    let dir2 = TempDir::new().unwrap();
+    let (state2, super_key2) = rbac_state(&dir2);
+    let server2 = TestServer::new(router(Arc::new(state2)));
+    let (k, v) = api_key_header(&super_key2);
+    let resp = server2
         .get("/internal/raft/membership")
-        .add_header(
-            axum::http::HeaderName::from_static("x-rekha-cluster-secret"),
-            axum::http::HeaderValue::from_static(""),
-        )
+        .add_header(k, v)
         .await;
     assert_eq!(
         resp.status_code(),
         401,
-        "empty secret must not match itself"
+        "a user API key must not reach internal routes"
+    );
+}
+
+/// mTLS is the other accepted transport, and it is declared, not inferred from
+/// a request header.
+#[tokio::test]
+async fn internal_routes_accept_mtls_mode() {
+    let dir = TempDir::new().unwrap();
+    let server = TestServer::new(router(Arc::new(open_state(&dir).with_internal_tls(true))));
+
+    let resp = server.get("/internal/raft/membership").await;
+    assert_ne!(
+        resp.status_code(),
+        401,
+        "an mTLS internal listener must accept internal routes"
     );
 }
 

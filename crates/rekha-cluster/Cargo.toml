@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 rekha-core = { path = "../rekha-core" }
+rekha-auth = { path = "../rekha-auth" }
 rekha-storage = { path = "../rekha-storage" }
 serde.workspace = true
 serde_json.workspace = true

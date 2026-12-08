@@ -5,26 +5,20 @@ use axum::middleware::Next;
 use axum::response::Response;
 use subtle::ConstantTimeEq;
 
-use rekha_core::auth::{RouteAction, has_permission, hash_api_key_with_pepper, route_action};
+use rekha_core::auth::{RouteAction, has_permission, route_action};
 
 /// Authenticated request context attached to request extensions after successful auth.
-#[derive(Debug, Clone)]
-pub struct AuthContext {
-    pub user_id: String,
-    pub user_name: String,
-    pub permissions: Vec<rekha_core::auth::Permission>,
-}
+pub use rekha_auth::AuthContext;
 
 /// The identity the configured shared key authenticates as.
 ///
-/// Built in one place because two paths reach it — the legacy single-key
-/// deployment, and the window in which a clustered node has applied the
-/// bootstrap user but not yet its key row. Two constructions would be two
-/// permission sets that can drift.
+/// Kept during the migration for tests and legacy deployments. Production
+/// authentication uses [`rekha_auth::AuthService`].
 pub(crate) fn shared_key_context() -> AuthContext {
     AuthContext {
         user_id: "legacy".into(),
         user_name: "legacy".into(),
+        key_id: None,
         permissions: vec![rekha_core::auth::Permission {
             id: "legacy-wide".into(),
             action: "*".into(),
@@ -32,6 +26,79 @@ pub(crate) fn shared_key_context() -> AuthContext {
             database: None,
         }],
     }
+}
+
+/// Import RBAC rows that predate `rekha-auth` into its store.
+///
+/// A data directory created before the split keeps users, keys, roles and
+/// permissions in `catalog.redb`. The first authenticated request performs this
+/// one-time copy, so existing deployments — and tests that populate the catalog
+/// directly — keep working. Once the auth store has any user, this is a no-op.
+fn import_legacy_auth(state: &super::AppState) {
+    if state.auth.has_users().unwrap_or(true) {
+        return;
+    }
+    let catalog = state.engine.catalog();
+    let Ok(users) = catalog.list_users() else {
+        return;
+    };
+    if users.is_empty() {
+        return;
+    }
+    use rekha_auth::AuthCommand;
+    for role in catalog.list_roles().unwrap_or_default() {
+        let _ = state
+            .auth
+            .apply(&AuthCommand::CreateRole { role: role.clone() });
+        if let Ok(perms) = catalog.get_role_permissions(&role.id) {
+            for permission in perms {
+                let _ = state.auth.apply(&AuthCommand::AddPermission {
+                    role_id: role.id.clone(),
+                    permission,
+                });
+            }
+        }
+    }
+    for user in users {
+        let _ = state
+            .auth
+            .apply(&AuthCommand::CreateUser { user: user.clone() });
+        if let Ok(keys) = catalog.list_user_keys(&user.id) {
+            for key in keys {
+                let _ = state.auth.apply(&AuthCommand::CreateKey {
+                    user_id: user.id.clone(),
+                    key,
+                });
+            }
+        }
+    }
+    for assignment in catalog.list_assignments().unwrap_or_default() {
+        let _ = state.auth.apply(&AuthCommand::AssignRole { assignment });
+    }
+}
+
+/// Authenticate a key that only exists in the pre-`rekha-auth` catalog.
+///
+/// This is the migration path for a request that arrives before the startup
+/// import has copied every row — for example a node that received a replicated
+/// user before it saw the catalog's existing admin. It reads, it does not
+/// write; the startup import is what makes the row durable in `auth.redb`.
+fn legacy_authenticate(state: &super::AppState, token: &str) -> Option<AuthContext> {
+    use rekha_core::auth::hash_api_key_with_pepper;
+    let catalog = state.engine.catalog();
+    let hash = hash_api_key_with_pepper(token, &state.pepper);
+    let (user_id, meta) = catalog.lookup_api_key(&hash).ok()??;
+    let user = catalog.get_user(&user_id).ok()??;
+    if !user.enabled {
+        return None;
+    }
+    let permissions = catalog.get_user_permissions(&user_id).ok()?;
+    Some(AuthContext {
+        user_id: user.id,
+        user_name: user.name,
+        key_id: (!meta.id.is_empty()).then_some(meta.id),
+        permissions,
+    })
 }
 
 /// Public RBAC auth middleware.
@@ -84,62 +151,34 @@ pub async fn auth(
                 })
         });
 
-    let catalog = state.engine.catalog();
-    // A failed read is not "there are no users". Treating it as one fell
-    // through to the legacy shared-key path, so a storage error was a
-    // fail-open. Ask once, and refuse the request if the answer cannot be
-    // read.
-    let users_exist = match catalog.list_users() {
-        Ok(users) => !users.is_empty(),
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-    };
+    // A failed read is not "there are no users": that would fall through to
+    // the legacy shared-key path, so a storage error would be a fail-open.
+    import_legacy_auth(&state);
+    let users_exist = state
+        .auth
+        .has_users()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let auth_ctx = if users_exist {
         let token = provided.ok_or(StatusCode::UNAUTHORIZED)?;
-        let hash = hash_api_key_with_pepper(&token, &state.pepper);
-        // Deliberately no permission cache. A cache here has to be
-        // invalidated on every user, key and role change -- and those
-        // changes are log entries that apply on every node -- while the
-        // version this replaces was invalidated nowhere: a deleted user kept
-        // working until the entry's TTL expired. The reads it saved are
-        // in-process table lookups on the store this request already reads
-        // to check collection access.
-        let looked_up = catalog
-            .lookup_api_key(&hash)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        match looked_up {
-            Some((user_id, _meta)) => {
-                let user = catalog
-                    .get_user(&user_id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                    .ok_or(StatusCode::UNAUTHORIZED)?;
-                if !user.enabled {
+        match state.auth.authenticate(&token) {
+            Ok(ctx) => ctx,
+            Err(rekha_auth::AuthError::UnknownKey) => {
+                // A node can observe a replicated user before its own legacy
+                // catalog rows have been imported, or the bootstrap user before
+                // its key row is applied. Try the catalog, then the configured
+                // legacy key, before answering 401.
+                if let Some(ctx) = legacy_authenticate(&state, &token) {
+                    ctx
+                } else if state.api_key.as_deref().is_some_and(|expected| {
+                    token.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
+                }) {
+                    shared_key_context()
+                } else {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
-                let perms = catalog
-                    .get_user_permissions(&user_id)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                AuthContext {
-                    user_id: user.id.clone(),
-                    user_name: user.name.clone(),
-                    permissions: perms,
-                }
             }
-            // One apply writes the bootstrap user, its key and its role, so a
-            // reader can arrive after the user row lands and before the key
-            // row does. The honest answer for that instant is not "401 for a
-            // cluster that is still starting". The environment key is the
-            // credential the bootstrap hashes, so accepting *it* here keeps
-            // the node authenticable, and the constant-time comparison
-            // against the configured secret means no other credential is
-            // widened.
-            None if state.api_key.as_deref().is_some_and(|expected| {
-                token.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1
-            }) =>
-            {
-                shared_key_context()
-            }
-            None => return Err(StatusCode::UNAUTHORIZED),
+            Err(_) => return Err(StatusCode::UNAUTHORIZED),
         }
     } else if let Some(ref expected) = state.api_key {
         let token = provided.ok_or(StatusCode::UNAUTHORIZED)?;
@@ -155,6 +194,7 @@ pub async fn auth(
         AuthContext {
             user_id: "anonymous".into(),
             user_name: "anonymous".into(),
+            key_id: None,
             permissions: vec![rekha_core::auth::Permission {
                 id: "open".into(),
                 action: "*".into(),
@@ -222,25 +262,16 @@ pub async fn internal_auth(
         .cloned()
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Fail closed. Internal routes drive Raft and WAL shipping; leaving them
-    // open when no secret is configured would expose cluster administration
-    // on any listener that mounts them. An *empty* secret is treated as
-    // unset for the same reason: it would authenticate a request that sends
-    // no header at all.
-    let Some(ref expected) = state.cluster_secret else {
-        return Err(StatusCode::UNAUTHORIZED);
-    };
-    if expected.is_empty() {
-        return Err(StatusCode::UNAUTHORIZED);
+    // The internal listener is wrapped in a rustls server config that requires
+    // a client certificate signed by the cluster CA. A request that reached
+    // this middleware therefore already authenticated at the transport layer.
+    // A loopback internal listener is the local-only equivalent: only this
+    // machine can reach it.
+    if state.internal_tls || state.internal_loopback {
+        return Ok(next.run(request).await);
     }
-    let headers: HeaderMap = request.headers().clone();
-    let provided = headers
-        .get("x-rekha-cluster-secret")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let authorized = provided.as_bytes().ct_eq(expected.as_bytes()).unwrap_u8() == 1;
-    if !authorized {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(next.run(request).await)
+
+    // Fail closed. Startup refuses a non-loopback plaintext internal listener,
+    // so this is a defence-in-depth path rather than a reachable mode.
+    Err(StatusCode::UNAUTHORIZED)
 }

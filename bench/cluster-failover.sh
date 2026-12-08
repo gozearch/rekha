@@ -11,7 +11,6 @@ set -u
 BIN=/Users/sathyanarrayanan/gozearch/rekha-db/target/debug/rekha
 BASE=/tmp/rekha-cluster-failover
 K=smoke-test-key-0123456789abcdef012345
-SECRET=smoke-cluster-secret-0123456789abcdef
 P1=18101; P2=18102; P3=18103
 PEERS="1@127.0.0.1:$P1,2@127.0.0.1:$P2,3@127.0.0.1:$P3"
 C="api/v2/tenants/default_tenant/databases/default_database/collections"
@@ -20,16 +19,16 @@ FAIL=0
 # SIGKILL and wait: since the server drains on SIGTERM, a polite kill leaves the
 # previous run holding its ports while the next one tries to bind them.
 cleanup() {
-  pkill -9 -f "rekha serve --data-dir $BASE" 2>/dev/null
-  while pgrep -f "rekha serve --data-dir $BASE" >/dev/null 2>&1; do sleep 0.05; done
+  pkill -9 -f "rekha init --data-dir $BASE" 2>/dev/null
+  while pgrep -f "rekha init --data-dir $BASE" >/dev/null 2>&1; do sleep 0.05; done
 }
 trap cleanup EXIT
-cleanup; sleep 0.5; rm -rf "$BASE"; mkdir -p "$BASE"
+cleanup; sleep 0.5; rm -rf "$BASE"; mkdir -p "$BASE"; printf "%s" "$K" > "$BASE/admin.key"
 
 start() {
-  REKHA_API_KEY=$K REKHA_CLUSTER_SECRET=$SECRET \
-    "$BIN" serve --data-dir "$BASE/n$1" --host 127.0.0.1 --port "$2" \
-      --node-id "$1" --peers "$PEERS" ${3:-} > "$BASE/n$1.log" 2>&1 &
+  REKHA_API_KEY=$K \
+    "$BIN" init --data-dir "$BASE/n$1" --port "$2" \
+      --node-id "$1" --peers "$PEERS" --admin-key-file "$BASE/admin.key" --bootstrap-key-ttl 0 ${3:-} > "$BASE/n$1.log" 2>&1 &
 }
 
 port() { case $1 in 1) echo $P1;; 2) echo $P2;; 3) echo $P3;; esac }
@@ -85,7 +84,7 @@ KILLED_AT=$(python3 -c 'import time;print(time.time())')
 # would no longer exercise an abrupt death.
 # Resolve from the command line rather than a captured $!: a pid that silently
 # points elsewhere turns every later check into a false pass.
-LEADER_PID=$(pgrep -f "rekha serve --data-dir $BASE/n$OLD" | head -1)
+LEADER_PID=$(pgrep -f "rekha init --data-dir $BASE/n$OLD" | head -1)
 if [ -z "$LEADER_PID" ]; then echo "  FAIL could not resolve the leader's pid"; FAIL=1; fi
 kill -9 "$LEADER_PID" 2>/dev/null || true
 # A kill that silently failed would leave the old leader serving, and every

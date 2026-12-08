@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 rekha-api = { path = "../rekha-api" }
+rekha-auth = { path = "../rekha-auth" }
 rekha-cluster = { path = "../rekha-cluster" }
 rekha-engine = { path = "../rekha-engine" }
 rekha-core = { path = "../rekha-core" }
@@ -25,9 +26,12 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 axum-server.workspace = true
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+rcgen = { version = "0.13", features = ["x509-parser"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
-tracing-subscriber = "0.3"
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 [dev-dependencies]
 rekha-cluster = { path = "../rekha-cluster" }
@@ -36,6 +40,7 @@ rekha-wal = { path = "../rekha-wal" }
 uuid = { version = "1", features = ["v4", "serde"] }
 serde_json = { workspace = true }
 tempfile = "3"
+
 
 [lints]
 workspace = true

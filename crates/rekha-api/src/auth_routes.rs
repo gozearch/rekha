@@ -8,12 +8,10 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
+use rekha_auth::{AuthCommand, AuthError};
 use rekha_cluster::raft_types::ClusterOperation;
-use rekha_core::auth::{
-    KeyMeta, Permission, RoleRecord, UserRecord, generate_api_key, has_permission,
-    hash_api_key_with_pepper,
-};
-use rekha_storage::CatalogError;
+use rekha_core::auth::hash_api_key_with_pepper;
+use rekha_core::auth::{KeyMeta, KeyStatus, Permission, RoleRecord, UserRecord, has_permission};
 
 use crate::AppState;
 use crate::middleware::AuthContext;
@@ -22,15 +20,44 @@ use crate::middleware::AuthContext;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn catalog_status(e: CatalogError) -> (StatusCode, Json<serde_json::Value>) {
+fn auth_status(e: AuthError) -> (StatusCode, Json<serde_json::Value>) {
     let (code, msg) = match &e {
-        CatalogError::NotFound => (StatusCode::NOT_FOUND, e.to_string()),
-        CatalogError::AlreadyExists => (StatusCode::CONFLICT, e.to_string()),
-        CatalogError::InvalidArgument(m) => (StatusCode::BAD_REQUEST, m.clone()),
-        CatalogError::Storage(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.to_string()),
-        CatalogError::Serialization(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.clone()),
+        AuthError::UserNotFound | AuthError::RoleNotFound | AuthError::KeyNotFound => {
+            (StatusCode::NOT_FOUND, e.to_string())
+        }
+        AuthError::AlreadyExists => (StatusCode::CONFLICT, e.to_string()),
+        AuthError::InvalidArgument(m) => (StatusCode::BAD_REQUEST, m.clone()),
+        AuthError::UnknownKey
+        | AuthError::ExpiredKey
+        | AuthError::RevokedKey
+        | AuthError::UserDisabled => (StatusCode::UNAUTHORIZED, e.to_string()),
+        AuthError::NoUsers | AuthError::Store(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        }
     };
     (code, Json(serde_json::json!({ "error": msg })))
+}
+
+/// Apply an auth command through consensus when this node has a log, and
+/// directly otherwise. Single-node deployments still have a metadata group, so
+/// the first branch is the normal one.
+async fn commit_auth(
+    state: &AppState,
+    command: AuthCommand,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if let Some(ref raft) = state.raft {
+        raft.client_write(ClusterOperation::Auth(command))
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })
+    } else {
+        state.auth.apply(&command).map_err(auth_status)
+    }
 }
 
 fn require(auth: &AuthContext, action: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
@@ -59,41 +86,32 @@ fn conflict(message: impl Into<String>) -> (StatusCode, Json<serde_json::Value>)
 }
 
 /// Reject a request that could never commit successfully, before proposing it.
-///
-/// In cluster mode the handler's write is a Raft entry, so a request naming an
-/// unknown user or role commits and then fails to apply everywhere. The apply
-/// path no longer treats that as divergence, but the client would still get a
-/// 200 for a key that was never created. Validating here turns it into the 404
-/// it always was on a single node.
-///
-/// This reads applied state, not the committed head, so a concurrent delete can
-/// still slip through; that case is a harmless no-op at apply time rather than a
-/// failed node.
-fn ensure_user_exists(
+async fn ensure_user_exists(
     state: &AppState,
     user_id: &str,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    let found = state
-        .engine
-        .catalog()
-        .get_user(user_id)
-        .map_err(catalog_status)?;
-    match found {
-        Some(_) => Ok(()),
-        None => Err(not_found("user")),
+    // A read on a follower can lag the entry that created the user. Retry
+    // briefly before turning a committed create into a 404.
+    for _ in 0..20 {
+        if state.auth.get_user(user_id).map_err(auth_status)?.is_some() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    Err(not_found("user"))
 }
 
-fn ensure_role_exists(
+async fn ensure_role_exists(
     state: &AppState,
     role_id: &str,
 ) -> Result<RoleRecord, (StatusCode, Json<serde_json::Value>)> {
-    let found = state
-        .engine
-        .catalog()
-        .get_role(role_id)
-        .map_err(catalog_status)?;
-    found.ok_or_else(|| not_found("role"))
+    for _ in 0..20 {
+        if let Some(role) = state.auth.get_role(role_id).map_err(auth_status)? {
+            return Ok(role);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Err(not_found("role"))
 }
 
 // ---------------------------------------------------------------------------
@@ -134,12 +152,53 @@ impl From<UserRecord> for UserResponse {
 #[derive(Deserialize)]
 pub struct CreateKeyRequest {
     pub name: String,
+    /// Absolute expiry in milliseconds since the Unix epoch. Omitted means the
+    /// key does not expire.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
 pub struct CreateKeyResponse {
+    pub key_id: String,
     pub api_key: String,
     pub key_hash_hex: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct KeyResponse {
+    pub id: String,
+    pub name: String,
+    pub key_hash_hex: String,
+    pub created_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+    pub revoked_at_ms: Option<u64>,
+    pub status: &'static str,
+}
+
+impl KeyResponse {
+    fn from_meta(meta: KeyMeta) -> Self {
+        let status = match meta.status(rekha_auth::now_ms()) {
+            KeyStatus::Active => "active",
+            KeyStatus::Expired => "expired",
+            KeyStatus::Revoked => "revoked",
+        };
+        let key_hash_hex = meta
+            .key_hash
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        Self {
+            id: meta.id,
+            name: meta.name,
+            key_hash_hex,
+            created_at_ms: meta.created_at_ms,
+            expires_at_ms: meta.expires_at_ms,
+            revoked_at_ms: meta.revoked_at_ms,
+            status,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -195,54 +254,21 @@ async fn create_user(
             Json(serde_json::json!({ "error": "name must not be empty" })),
         ));
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    // A duplicate name is rejected by the catalog, but in cluster mode that
-    // rejection happens on apply — after the client already has a 200 and a key
-    // that will never authenticate. Answer it here instead.
     if state
-        .engine
-        .catalog()
+        .auth
         .get_user_by_name(&req.name)
-        .map_err(catalog_status)?
+        .map_err(auth_status)?
         .is_some()
     {
         return Err(conflict(format!("user `{}` already exists", req.name)));
     }
-    let user = UserRecord {
-        id: id.clone(),
-        name: req.name.clone(),
-        enabled: true,
-        created_at_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64,
-    };
-    let api_key = generate_api_key();
-    let hash = hash_api_key_with_pepper(&api_key, &state.pepper);
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::CreateUser {
-            user: user.clone(),
-            key_hash: hash,
-            key_label: "default".into(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .create_user(&user)
-            .map_err(catalog_status)?;
-        state
-            .engine
-            .catalog()
-            .create_api_key(&user.id, &hash, "default")
-            .map_err(catalog_status)?;
-    }
+    let (command, issued) = state
+        .auth
+        .prepare_user_with_key(&req.name, "default", None)
+        .map_err(auth_status)?;
+    let id = issued.user_id.clone();
+    let api_key = issued.plaintext.clone();
+    commit_auth(&state, command).await?;
     Ok(Json(CreateUserResponse {
         id,
         name: req.name,
@@ -255,11 +281,7 @@ async fn list_users(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<Vec<UserResponse>>, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "user.list")?;
-    let users = state
-        .engine
-        .catalog()
-        .list_users()
-        .map_err(catalog_status)?;
+    let users = state.auth.list_users().map_err(auth_status)?;
     Ok(Json(users.into_iter().map(UserResponse::from).collect()))
 }
 
@@ -270,10 +292,9 @@ async fn get_user(
 ) -> Result<Json<UserResponse>, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "user.list")?;
     let user = state
-        .engine
-        .catalog()
+        .auth
         .get_user(&id)
-        .map_err(catalog_status)?
+        .map_err(auth_status)?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
@@ -289,23 +310,7 @@ async fn delete_user(
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "user.delete")?;
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::DeleteUser {
-            user_id: id.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .delete_user(&id)
-            .map_err(catalog_status)?;
-    }
+    commit_auth(&state, AuthCommand::DeleteUser { user_id: id }).await?;
     Ok(StatusCode::OK)
 }
 
@@ -324,32 +329,19 @@ async fn create_api_key(
     }
     // A key for a user that does not exist can never apply. Check before
     // proposing, so the answer is a 404 rather than a committed no-op.
-    ensure_user_exists(&state, &user_id)?;
-    let api_key = generate_api_key();
-    let hash = hash_api_key_with_pepper(&api_key, &state.pepper);
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::CreateApiKey {
-            user_id: user_id.clone(),
-            key_hash: hash,
-            label: req.name.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .create_api_key(&user_id, &hash, &req.name)
-            .map_err(catalog_status)?;
-    }
+    ensure_user_exists(&state, &user_id).await?;
+    let (command, issued) = state
+        .auth
+        .prepare_key(&user_id, &req.name, req.expires_at_ms)
+        .map_err(auth_status)?;
+    commit_auth(&state, command).await?;
+    let hash = hash_api_key_with_pepper(&issued.plaintext, &state.pepper);
     let hex = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
     Ok(Json(CreateKeyResponse {
-        api_key,
+        key_id: issued.key_id,
+        api_key: issued.plaintext,
         key_hash_hex: hex,
+        expires_at_ms: issued.expires_at_ms,
     }))
 }
 
@@ -360,24 +352,14 @@ async fn delete_api_key(
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "user.manage_keys")?;
     let hash = hex_to_hash(&hash_hex)?;
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::DeleteApiKey {
-            user_id: user_id.clone(),
+    commit_auth(
+        &state,
+        AuthCommand::DeleteKeyByHash {
+            user_id,
             key_hash: hash,
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .delete_api_key(&user_id, &hash)
-            .map_err(catalog_status)?;
-    }
+        },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -410,14 +392,10 @@ async fn list_user_keys(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthContext>,
     Path(user_id): Path<String>,
-) -> Result<Json<Vec<KeyMeta>>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<Vec<KeyResponse>>, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "user.manage_keys")?;
-    let keys = state
-        .engine
-        .catalog()
-        .list_user_keys(&user_id)
-        .map_err(catalog_status)?;
-    Ok(Json(keys))
+    let keys = state.auth.list_keys(&user_id).map_err(auth_status)?;
+    Ok(Json(keys.into_iter().map(KeyResponse::from_meta).collect()))
 }
 
 // ---------------------------------------------------------------------------
@@ -439,36 +417,23 @@ async fn create_role(
     // Same reasoning as `create_user`: a duplicate name only fails at apply
     // time in a cluster, so check it here.
     if state
-        .engine
-        .catalog()
+        .auth
         .list_roles()
-        .map_err(catalog_status)?
+        .map_err(auth_status)?
         .iter()
         .any(|r| r.name == req.name)
     {
         return Err(conflict(format!("role `{}` already exists", req.name)));
     }
-    let role = RoleRecord {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: req.name,
-        description: req.description.unwrap_or_default(),
-        built_in: false,
+    let command = state
+        .auth
+        .prepare_role(&req.name, req.description.as_deref().unwrap_or_default())
+        .map_err(auth_status)?;
+    let role = match &command {
+        AuthCommand::CreateRole { role } => role.clone(),
+        _ => unreachable!("prepare_role returns CreateRole"),
     };
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::CreateRole { role: role.clone() };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .create_role(&role)
-            .map_err(catalog_status)?;
-    }
+    commit_auth(&state, command).await?;
     Ok(Json(RoleResponse::from(role)))
 }
 
@@ -477,11 +442,7 @@ async fn list_roles(
     Extension(auth): Extension<AuthContext>,
 ) -> Result<Json<Vec<RoleResponse>>, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "role.assign")?;
-    let roles = state
-        .engine
-        .catalog()
-        .list_roles()
-        .map_err(catalog_status)?;
+    let roles = state.auth.list_roles().map_err(auth_status)?;
     Ok(Json(roles.into_iter().map(RoleResponse::from).collect()))
 }
 
@@ -495,30 +456,14 @@ async fn delete_role(
     // removing one would leave every assignment to it dangling. The catalog
     // refuses it, but only at apply time in a cluster, which would commit a
     // no-op. Refuse it here where the client can see it.
-    let role = ensure_role_exists(&state, &id)?;
+    let role = ensure_role_exists(&state, &id).await?;
     if role.built_in {
         return Err(conflict(format!(
             "role `{}` is built in and cannot be deleted",
             role.name
         )));
     }
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::DeleteRole {
-            role_id: id.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .delete_role(&id)
-            .map_err(catalog_status)?;
-    }
+    commit_auth(&state, AuthCommand::DeleteRole { role_id: id }).await?;
     Ok(StatusCode::OK)
 }
 
@@ -535,31 +480,21 @@ async fn add_permission(
             Json(serde_json::json!({ "error": "action must not be empty" })),
         ));
     }
-    ensure_role_exists(&state, &role_id)?;
+    ensure_role_exists(&state, &role_id).await?;
     let perm = Permission {
         id: uuid::Uuid::new_v4().to_string(),
         action: req.action,
         tenant: req.tenant,
         database: req.database,
     };
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::AddPermission {
+    commit_auth(
+        &state,
+        AuthCommand::AddPermission {
             role_id: role_id.clone(),
             permission: perm.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .add_permission(&role_id, &perm)
-            .map_err(catalog_status)?;
-    }
+        },
+    )
+    .await?;
     Ok(Json(perm))
 }
 
@@ -569,24 +504,14 @@ async fn remove_permission(
     Path((role_id, perm_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "role.manage_permissions")?;
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::RemovePermission {
-            role_id: role_id.clone(),
-            perm_id: perm_id.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .remove_permission(&role_id, &perm_id)
-            .map_err(catalog_status)?;
-    }
+    commit_auth(
+        &state,
+        AuthCommand::RemovePermission {
+            role_id,
+            permission_id: perm_id,
+        },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -597,10 +522,9 @@ async fn get_role_permissions(
 ) -> Result<Json<Vec<Permission>>, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "role.assign")?;
     let perms = state
-        .engine
-        .catalog()
+        .auth
         .get_role_permissions(&role_id)
-        .map_err(catalog_status)?;
+        .map_err(auth_status)?;
     Ok(Json(perms))
 }
 
@@ -615,27 +539,15 @@ async fn assign_role(
     Json(req): Json<AssignRoleRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "role.assign")?;
-    ensure_user_exists(&state, &user_id)?;
-    ensure_role_exists(&state, &req.role_id)?;
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::AssignRole {
-            user_id: user_id.clone(),
-            role_id: req.role_id.clone(),
-            assigned_by: auth.user_id.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .assign_role(&user_id, &req.role_id, &auth.user_id)
-            .map_err(catalog_status)?;
-    }
+    ensure_user_exists(&state, &user_id).await?;
+    ensure_role_exists(&state, &req.role_id).await?;
+    let assignment = rekha_core::auth::RoleAssignment {
+        user_id: user_id.clone(),
+        role_id: req.role_id.clone(),
+        assigned_at_ms: rekha_auth::now_ms(),
+        assigned_by: auth.user_id.clone(),
+    };
+    commit_auth(&state, AuthCommand::AssignRole { assignment }).await?;
     Ok(StatusCode::OK)
 }
 
@@ -645,24 +557,7 @@ async fn unassign_role(
     Path((user_id, role_id)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "role.assign")?;
-    if let Some(ref raft) = state.raft {
-        let op = ClusterOperation::UnassignRole {
-            user_id: user_id.clone(),
-            role_id: role_id.clone(),
-        };
-        raft.client_write(op).await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-        })?;
-    } else {
-        state
-            .engine
-            .catalog()
-            .unassign_role(&user_id, &role_id)
-            .map_err(catalog_status)?;
-    }
+    commit_auth(&state, AuthCommand::UnassignRole { user_id, role_id }).await?;
     Ok(StatusCode::OK)
 }
 
@@ -672,11 +567,7 @@ async fn get_user_roles(
     Path(user_id): Path<String>,
 ) -> Result<Json<Vec<RoleRecord>>, (StatusCode, Json<serde_json::Value>)> {
     require(&auth, "user.list")?;
-    let roles = state
-        .engine
-        .catalog()
-        .get_user_roles(&user_id)
-        .map_err(catalog_status)?;
+    let roles = state.auth.get_user_roles(&user_id).map_err(auth_status)?;
     Ok(Json(roles.into_iter().map(|(r, _)| r).collect()))
 }
 
@@ -689,15 +580,11 @@ async fn whoami(
     Extension(auth): Extension<AuthContext>,
 ) -> Json<serde_json::Value> {
     // Return current user + permissions
-    let user = state
-        .engine
-        .catalog()
-        .get_user(&auth.user_id)
-        .ok()
-        .flatten();
+    let user = state.auth.get_user(&auth.user_id).ok().flatten();
     Json(serde_json::json!({
         "user_id": auth.user_id,
         "user_name": auth.user_name,
+        "key_id": auth.key_id,
         "enabled": user.map(|u| u.enabled).unwrap_or(true),
         "permissions": auth.permissions,
     }))

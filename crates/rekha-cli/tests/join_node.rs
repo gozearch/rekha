@@ -28,23 +28,6 @@ use serde_json::json;
 const EXISTING: usize = 4;
 const JOINING_ID: u64 = 5;
 
-/// Whether a node reports ready, without waiting for it.
-async fn is_ready(node: &Node) -> bool {
-    match client()
-        .get(node.url("/ready"))
-        .header("x-chroma-token", KEY)
-        .send()
-        .await
-    {
-        Ok(resp) => resp
-            .text()
-            .await
-            .unwrap_or_default()
-            .contains("\"ready\":true"),
-        Err(_) => false,
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_node_joins_without_restarting_the_cluster() {
     let _serial = SERIAL.lock().await;
@@ -53,6 +36,7 @@ async fn a_new_node_joins_without_restarting_the_cluster() {
     let ports: Vec<u16> = (0..EXISTING).map(|_| free_port()).collect();
     let nodes = spawn_cluster(&dirs, &ports);
     wait_ready(&nodes).await;
+    wait_voters(&nodes, EXISTING).await;
 
     // A collection with data, so joining means learning something rather than
     // replaying an empty log.
@@ -88,36 +72,11 @@ async fn a_new_node_joins_without_restarting_the_cluster() {
         .expect("the leader is one of the nodes");
     let url = leader.url("");
 
-    // The joining node starts with no peers and no placement. It is not ready,
-    // because it has no leader to follow yet — which is the honest answer, not
-    // a failure.
+    // One command: the joining node contacts a running member, is admitted as
+    // a learner, learns the placement, and starts serving.
     let join_dir = temp_dir();
     let join_port = free_port();
     let joining = spawn_joining_node(&join_dir, join_port, JOINING_ID, &url);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        assert!(
-            !is_ready(&joining).await,
-            "a node that has not been admitted yet must not report ready"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-
-    // One command, against the leader. No node is restarted and no `--peers`
-    // changes.
-    let addr = format!("127.0.0.1:{join_port}");
-    let (code, _stdout, stderr) = rekha(
-        &[
-            "membership",
-            "add",
-            "--node-id",
-            &JOINING_ID.to_string(),
-            "--addr",
-            &addr,
-        ],
-        &url,
-    );
-    assert_eq!(code, 0, "admitting the learner failed: {stderr}");
 
     // Admission is asynchronous: the command returns once the learner is a
     // member, not once it has caught up. Readiness is the assertion that it did.
@@ -171,9 +130,19 @@ async fn a_new_node_joins_without_restarting_the_cluster() {
             .send()
             .await
             .expect("request to the joining node");
+        let status = response.status().as_u16();
+        if status == 503 {
+            // The shard group is still electing a leader or the request is
+            // being forwarded; the API contract is to retry.
+            assert!(
+                Instant::now() < deadline,
+                "the joining node kept returning 503 for 90s"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            continue;
+        }
         assert_eq!(
-            response.status().as_u16(),
-            200,
+            status, 200,
             "the joining node must answer for a collection it does not host"
         );
         let body = response.json::<serde_json::Value>().await.expect("json");
@@ -208,5 +177,67 @@ async fn a_new_node_joins_without_restarting_the_cluster() {
         serde_json::from_str::<serde_json::Value>(&body).expect("json")["count"].as_u64(),
         Some(2),
         "the existing members must still serve their data: {body}"
+    );
+}
+
+/// Two nodes that call `join` at the same moment must not be assigned the same
+/// id.
+///
+/// Both read the leader's current maximum before either `AddNode` committed, so
+/// both were given the next id. The later write overwrote the earlier node's
+/// address, and the earlier process never caught up: the cluster reported two
+/// voters while one of them was the wrong process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_joins_are_assigned_distinct_ids() {
+    let _serial = SERIAL.lock().await;
+
+    let dirs = vec![temp_dir()];
+    let ports = vec![free_port()];
+    let nodes = spawn_cluster(&dirs, &ports);
+    wait_ready(&nodes).await;
+    wait_voters(&nodes, 1).await;
+    let url = nodes[0].url("");
+
+    // `0` asks the leader to assign an id. The joiners must stay alive for the
+    // whole test: a `[a, b]` temporary would drop them (and kill their
+    // processes) at the end of the readiness check.
+    let joiners = vec![
+        spawn_joining_node(&temp_dir(), free_port(), 0, &url),
+        spawn_joining_node(&temp_dir(), free_port(), 0, &url),
+    ];
+
+    wait_ready(&joiners).await;
+
+    // The property under test is id assignment, not promotion: two concurrent
+    // joins must be recorded as three distinct members. Promotion is covered by
+    // the single-join test above and by the 3-node integration runs.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let members = loop {
+        let listed = membership(&nodes[0].url(""));
+        let members: Vec<u64> = listed["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .collect();
+        if members.len() >= 3 {
+            break members;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both joiners were not recorded as members: {listed}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let unique: std::collections::BTreeSet<u64> = members.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        members.len(),
+        "two concurrent joins were assigned the same id: {members:?}"
+    );
+    assert_eq!(
+        members.len(),
+        3,
+        "both joiners must be members: {members:?}"
     );
 }

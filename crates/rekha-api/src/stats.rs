@@ -59,13 +59,10 @@ pub(crate) async fn counts_for(
         let Some(url) = state.peers.url(owner) else {
             continue;
         };
-        let mut request = state
+        let request = state
             .http
             .post(format!("{url}/internal/stats/counts"))
             .json(&ids);
-        if let Some(secret) = state.cluster_secret.as_deref() {
-            request = request.header(crate::leadership::SECRET_HEADER, secret);
-        }
         match request.send().await {
             Ok(response) => match response
                 .json::<std::collections::HashMap<String, u64>>()

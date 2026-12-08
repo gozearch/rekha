@@ -102,6 +102,12 @@ pub struct GetRequest {
     pub where_document: Option<rekha_core::filter::WhereDocument>,
     #[serde(default)]
     pub include: Vec<String>,
+    /// Page size for a no-ids listing.
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Page start for a no-ids listing.
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Serialize)]

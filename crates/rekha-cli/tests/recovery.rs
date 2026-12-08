@@ -52,16 +52,24 @@ async fn build_fixture() -> Fixture {
     let root = dir.path().join("data");
     std::fs::create_dir_all(&root).expect("data dir");
     let port = free_port();
+    let internal_port = free_port();
+    let key_path = root.join("admin.key");
+    std::fs::write(&key_path, KEY).expect("write admin key");
 
     let child = Command::new(env!("CARGO_BIN_EXE_rekha"))
-        .arg("serve")
+        .arg("init")
         .arg("--data-dir")
         .arg(&root)
-        .arg("--host")
-        .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
-        .env("REKHA_API_KEY", KEY)
+        .arg("--internal-port")
+        .arg(internal_port.to_string())
+        .arg("--admin-key-file")
+        .arg(&key_path)
+        .arg("--bootstrap-key-ttl")
+        .arg("0")
+        .arg("--single-node")
+        .env("REKHA_ADVERTISE_ADDR", format!("127.0.0.1:{internal_port}"))
         .env("RUST_LOG", "error")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -415,15 +423,24 @@ async fn a_restored_directory_serves_the_data_that_was_backed_up() {
     // And it must serve. This is the half that a checksum comparison cannot
     // prove: the node opens the restored files and answers from them.
     let port = free_port();
+    let internal_port = free_port();
+    let key_path = restored.join("admin.key");
+    std::fs::write(&key_path, KEY).expect("write admin key");
+
     let child = Command::new(env!("CARGO_BIN_EXE_rekha"))
-        .arg("serve")
+        .arg("init")
         .arg("--data-dir")
         .arg(&restored)
-        .arg("--host")
-        .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
-        .env("REKHA_API_KEY", KEY)
+        .arg("--internal-port")
+        .arg(internal_port.to_string())
+        .arg("--admin-key-file")
+        .arg(&key_path)
+        .arg("--bootstrap-key-ttl")
+        .arg("0")
+        .arg("--single-node")
+        .env("REKHA_ADVERTISE_ADDR", format!("127.0.0.1:{internal_port}"))
         .env("RUST_LOG", "error")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

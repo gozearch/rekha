@@ -492,11 +492,10 @@ pub(crate) async fn get_records(
     )?;
     let ids = req.ids.unwrap_or_default();
     let include_embeddings = req.include.iter().any(|s| s == "embeddings");
+    let offset = req.offset.unwrap_or(0);
 
     let records: Vec<Option<rekha_engine::Record>> = if is_partitioned(&state, &id) {
-        if ids.is_empty() && req.where_filter.is_none() && req.where_document.is_none() {
-            Vec::new()
-        } else if !ids.is_empty() {
+        if !ids.is_empty() {
             let Some(shards) = state.shards.as_ref() else {
                 return Err(ApiError::Engine(EngineError::Unavailable(
                     "no shards configured".into(),
@@ -558,13 +557,19 @@ pub(crate) async fn get_records(
                 all_recs.extend(list);
             }
             all_recs.sort_by_key(|r| r.seq);
-            all_recs.into_iter().map(Some).collect()
+            all_recs
+                .into_iter()
+                .skip(offset)
+                .take(req.limit.unwrap_or(usize::MAX))
+                .map(Some)
+                .collect()
         }
-    } else if ids.is_empty() && req.where_filter.is_none() && req.where_document.is_none() {
-        Vec::new()
-    } else if req.where_filter.is_none() && req.where_document.is_none() {
+    } else if !ids.is_empty() && req.where_filter.is_none() && req.where_document.is_none() {
         state.engine.get(&id, &ids)?
     } else {
+        // `ids = []` with no filter means "list the collection". Returning an
+        // empty vector here made `records` and any offset/limit browse return
+        // nothing for every clustered collection.
         state
             .engine
             .get_records(
@@ -572,8 +577,8 @@ pub(crate) async fn get_records(
                 (!ids.is_empty()).then_some(ids.as_slice()),
                 req.where_filter.as_ref(),
                 req.where_document.as_ref(),
-                None,
-                0,
+                req.limit,
+                req.offset.unwrap_or(0),
             )?
             .into_iter()
             .map(Some)

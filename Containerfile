@@ -36,13 +36,13 @@ USER 10001:10001
 
 VOLUME /data
 EXPOSE 8000
+EXPOSE 9000
 
 ENV REKHA_DATA_DIR=/data
-ENV REKHA_HOST=0.0.0.0
 ENV REKHA_PORT=8000
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=15s --retries=3 \
-    CMD curl -sf http://localhost:8000/health || exit 1
+    CMD curl -sfk https://localhost:8000/health || curl -sf http://localhost:8000/health || exit 1
 
 ENTRYPOINT ["rekha"]
-CMD ["serve"]
+CMD ["init"]

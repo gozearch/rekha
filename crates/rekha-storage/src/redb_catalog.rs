@@ -38,6 +38,10 @@ const DATABASES: TableDefinition<(&str, &str), &[u8]> = TableDefinition::new("da
 const COLLECTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("collections");
 const COLLECTION_BY_NAME: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("collection_by_name");
+/// Collection ids that were deleted. Kept so a shard group replaying an old
+/// `AddCollection`/`Batch` entry can tell "not applied yet" from "deleted", and
+/// so a name can be reused without resurrecting the old id.
+const DELETED_COLLECTIONS: TableDefinition<&str, u64> = TableDefinition::new("deleted_collections");
 const SEGMENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("segments");
 const SEGMENT_METADATA: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("segment_metadata");
@@ -211,6 +215,7 @@ impl RedbCatalog {
             write_txn.open_table(DATABASES)?;
             write_txn.open_table(COLLECTIONS)?;
             write_txn.open_table(COLLECTION_BY_NAME)?;
+            write_txn.open_table(DELETED_COLLECTIONS)?;
             write_txn.open_table(SEGMENTS)?;
             write_txn.open_table(SEGMENT_METADATA)?;
             write_txn.open_table(AUTH_USERS)?;
@@ -318,6 +323,10 @@ impl Catalog for RedbCatalog {
 
         let write_txn = self.db.begin_write()?;
         {
+            let deleted = write_txn.open_table(DELETED_COLLECTIONS)?;
+            if deleted.get(id_key.as_str())?.is_some() {
+                return Err(CatalogError::Tombstoned);
+            }
             let mut by_name = write_txn.open_table(COLLECTION_BY_NAME)?;
             if by_name.get(name_key)?.is_some() {
                 return Err(CatalogError::AlreadyExists);
@@ -335,6 +344,10 @@ impl Catalog for RedbCatalog {
         config: &CollectionConfig,
         shard: Option<ShardId>,
     ) -> Result<CollectionRecord, CatalogError> {
+        // A deleted id must never be recreated by a replayed AddCollection.
+        if self.is_collection_tombstoned(&config.id)? {
+            return Err(CatalogError::Tombstoned);
+        }
         // Idempotent by design: replicated entries are re-applied on restart and
         // on every node, and "already recorded" is the expected case.
         if let Some(existing) = self.get_collection_by_id(&config.id)? {
@@ -476,6 +489,60 @@ impl Catalog for RedbCatalog {
         }
         write_txn.commit()?;
         Ok(())
+    }
+
+    fn tombstone_collection(&self, id: &Uuid, deleted_at: u64) -> CatalogResult<()> {
+        let id_key = id.to_string();
+        let write_txn = self.db.begin_write()?;
+        {
+            let mut deleted = write_txn.open_table(DELETED_COLLECTIONS)?;
+            if deleted.get(id_key.as_str())?.is_some() {
+                return Ok(());
+            }
+            let record_bytes = {
+                let collections = write_txn.open_table(COLLECTIONS)?;
+                collections
+                    .get(id_key.as_str())?
+                    .map(|guard| guard.value().to_vec())
+            };
+            if let Some(bytes) = record_bytes {
+                let record: CollectionRecord = Self::decode(&bytes)?;
+                let mut by_name = write_txn.open_table(COLLECTION_BY_NAME)?;
+                by_name.remove((
+                    record.config.tenant.as_str(),
+                    record.config.database.as_str(),
+                    record.config.name.as_str(),
+                ))?;
+            }
+            {
+                let mut collections = write_txn.open_table(COLLECTIONS)?;
+                collections.remove(id_key.as_str())?;
+            }
+            deleted.insert(id_key.as_str(), deleted_at)?;
+        }
+        write_txn.commit()?;
+        Ok(())
+    }
+
+    fn is_collection_tombstoned(&self, id: &Uuid) -> CatalogResult<bool> {
+        let read_txn = self.db.begin_read()?;
+        let deleted = read_txn.open_table(DELETED_COLLECTIONS)?;
+        Ok(deleted.get(id.to_string().as_str())?.is_some())
+    }
+
+    fn list_deleted_collections(&self) -> CatalogResult<Vec<(Uuid, u64)>> {
+        let read_txn = self.db.begin_read()?;
+        let deleted = read_txn.open_table(DELETED_COLLECTIONS)?;
+        let mut out = Vec::new();
+        for entry in deleted.iter()? {
+            let (key, value) = entry?;
+            let id = Uuid::parse_str(key.value()).map_err(|e| {
+                CatalogError::InvalidArgument(format!("deleted collection id: {e}"))
+            })?;
+            out.push((id, value.value()));
+        }
+        out.sort_by_key(|(_, deleted_at)| *deleted_at);
+        Ok(out)
     }
 
     fn advance_log_offset(&self, id: &Uuid, seq: u64) -> Result<(), CatalogError> {
@@ -659,12 +726,15 @@ impl Catalog for RedbCatalog {
             }
             let mut user_keys = write_txn.open_table(AUTH_USER_KEYS)?;
             let meta = KeyMeta {
+                id: uuid::Uuid::new_v4().to_string(),
                 name: label.to_owned(),
                 key_hash: *key_hash,
                 created_at_ms: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64,
+                expires_at_ms: None,
+                revoked_at_ms: None,
                 last_used_ms: None,
             };
             let meta_bytes = Self::encode(&meta)?;
@@ -1192,6 +1262,41 @@ mod tests {
             catalog.list_collections("tenant_b", "db_a").unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn a_tombstoned_id_is_refused_but_its_name_can_be_reused() {
+        let (_dir, catalog) = open_catalog();
+        catalog.create_tenant("tenant_a").unwrap();
+        catalog.create_database("tenant_a", "db_a").unwrap();
+
+        let first = config_named("reused");
+        catalog.create_collection(&first, Some(ShardId(1))).unwrap();
+        catalog.tombstone_collection(&first.id, 42).unwrap();
+
+        assert!(catalog.is_collection_tombstoned(&first.id).unwrap());
+        assert!(catalog.get_collection_by_id(&first.id).unwrap().is_none());
+        assert_eq!(
+            catalog.list_deleted_collections().unwrap(),
+            vec![(first.id, 42)]
+        );
+        assert!(matches!(
+            catalog.record_collection(&first, Some(ShardId(1))),
+            Err(CatalogError::Tombstoned)
+        ));
+
+        // The name is free again; a new id may take it.
+        let second = config_named("reused");
+        catalog
+            .create_collection(&second, Some(ShardId(1)))
+            .unwrap();
+        assert!(
+            catalog
+                .get_collection("tenant_a", "db_a", "reused")
+                .unwrap()
+                .is_some()
+        );
+        assert!(!catalog.is_collection_tombstoned(&second.id).unwrap());
     }
 
     #[test]

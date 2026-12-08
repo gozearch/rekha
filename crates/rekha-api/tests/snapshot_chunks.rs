@@ -20,8 +20,6 @@ use rekha_cluster::{MemoryLogStore, RaftTypeConfig, SnapshotStore};
 use rekha_engine::{Engine, EngineConfig};
 use rekha_storage::{LocalStorage, RedbCatalog};
 
-const SECRET: &str = "snapshot-chunk-test-secret-0123456789";
-
 struct Harness {
     base: String,
     _dir: tempfile::TempDir,
@@ -82,11 +80,11 @@ async fn harness() -> Harness {
                 tenant: "default_tenant".into(),
                 database: "default_database".into(),
                 api_key: None,
-                cluster_secret: Some(SECRET.into()),
                 pepper: Vec::new(),
                 allow_open_mode: true,
             },
         )
+        .with_internal_loopback(true)
         .with_data_via_log(true),
     );
 
@@ -139,7 +137,6 @@ impl Harness {
             .expect("client");
         let resp = client
             .post(&url)
-            .header("x-rekha-cluster-secret", SECRET)
             .header("content-type", "application/octet-stream")
             .header("x-rekha-snapshot-offset", chunk.offset.to_string())
             .header("x-rekha-snapshot-total", chunk.total.to_string())

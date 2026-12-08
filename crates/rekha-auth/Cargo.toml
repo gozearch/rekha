@@ -1,0 +1,22 @@
+[package]
+name = "rekha-auth"
+description = "RekhaDB authentication and authorization state: users, keys, roles, permissions."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+# Internal crate: shipped as part of the `rekha` binary, not published.
+publish = false
+
+[dependencies]
+rekha-core = { path = "../rekha-core" }
+redb = "4"
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+bincode = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

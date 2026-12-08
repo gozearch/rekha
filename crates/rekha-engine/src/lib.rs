@@ -544,6 +544,9 @@ pub struct Engine {
     /// `{collection_id}.checkpoint/` directory per collection.
     wal_dir: PathBuf,
     config: EngineConfig,
+    /// Live ownership of shards. Started from `config.scope`, widened when a
+    /// promoted learner starts a shard group and narrowed when one is dropped.
+    scope: RwLock<EngineScope>,
     collections: RwLock<HashMap<PartitionKey, Arc<Mutex<Collection>>>>,
 }
 
@@ -569,6 +572,29 @@ impl Engine {
     /// What a successful write currently promises about surviving a crash.
     pub fn durability(&self) -> Durability {
         self.config.durability
+    }
+
+    /// Add `shard` to this engine's live ownership.
+    ///
+    /// A node that starts with `join` is a learner and opens with an empty
+    /// scope. Promotion starts its shard groups asynchronously, so the scope
+    /// has to move with the groups or a local write on a newly led shard is
+    /// refused as `NotReplica` until the process restarts.
+    pub fn allow_shard(&self, shard: rekha_core::cluster::ShardId) {
+        let mut scope = self.scope.write();
+        if let EngineScope::Shards(hosted) = &mut *scope
+            && !hosted.contains(&shard)
+        {
+            hosted.push(shard);
+        }
+    }
+
+    /// Remove `shard` from this engine's live ownership.
+    pub fn disallow_shard(&self, shard: rekha_core::cluster::ShardId) {
+        let mut scope = self.scope.write();
+        if let EngineScope::Shards(hosted) = &mut *scope {
+            hosted.retain(|s| *s != shard);
+        }
     }
 
     /// Phase timings of the collection's most recent checkpoint.
@@ -607,11 +633,15 @@ impl Engine {
     ) -> EngineResult<Self> {
         let wal_dir = wal_dir.as_ref().to_path_buf();
         let mut collections = HashMap::new();
+        // Dimensions recovered from a WAL-only restart still need to reach the
+        // catalog row, or the next restart repeats the inference.
+        let mut recovered_dimensions: HashMap<Uuid, usize> = HashMap::new();
         for record in catalog.list_collections_all()? {
             let id = record.config.id;
             match &config.scope {
                 EngineScope::All => {
                     let key = PartitionKey::new(id, record.shard);
+                    let catalog_dimension = record.config.dimension;
                     let collection = Collection::open(
                         &id,
                         record.shard,
@@ -621,12 +651,18 @@ impl Engine {
                         config.durability.is_durable(),
                         record.max_seq_id,
                     )?;
+                    if catalog_dimension == 0 && collection.config.dimension > 0 {
+                        recovered_dimensions
+                            .entry(id)
+                            .or_insert(collection.config.dimension);
+                    }
                     collections.insert(key, Arc::new(Mutex::new(collection)));
                 }
                 EngineScope::Shards(hosted) => {
                     if let Some(shard) = record.shard {
                         if hosted.contains(&shard) {
                             let key = PartitionKey::new(id, Some(shard));
+                            let catalog_dimension = record.config.dimension;
                             let collection = Collection::open(
                                 &id,
                                 Some(shard),
@@ -636,10 +672,16 @@ impl Engine {
                                 config.durability.is_durable(),
                                 record.max_seq_id,
                             )?;
+                            if catalog_dimension == 0 && collection.config.dimension > 0 {
+                                recovered_dimensions
+                                    .entry(id)
+                                    .or_insert(collection.config.dimension);
+                            }
                             collections.insert(key, Arc::new(Mutex::new(collection)));
                         }
                     } else {
                         // Intra-collection sharded across all shards: open partition for each hosted shard
+                        let catalog_dimension = record.config.dimension;
                         for &shard in hosted {
                             let key = PartitionKey::new(id, Some(shard));
                             let collection = Collection::open(
@@ -651,17 +693,34 @@ impl Engine {
                                 config.durability.is_durable(),
                                 record.max_seq_id,
                             )?;
+                            if catalog_dimension == 0 && collection.config.dimension > 0 {
+                                recovered_dimensions
+                                    .entry(id)
+                                    .or_insert(collection.config.dimension);
+                            }
                             collections.insert(key, Arc::new(Mutex::new(collection)));
                         }
                     }
                 }
             }
         }
+        for (id, dimension) in recovered_dimensions {
+            if let Err(e) = catalog.update_collection_dimension(&id, dimension) {
+                tracing::warn!(
+                    collection = %id,
+                    dimension,
+                    error = %e,
+                    "could not persist a dimension recovered from the WAL"
+                );
+            }
+        }
+        let scope = RwLock::new(config.scope.clone());
         Ok(Self {
             catalog,
             storage,
             wal_dir,
             config,
+            scope,
             collections: RwLock::new(collections),
         })
     }
@@ -694,7 +753,8 @@ impl Engine {
     /// Idempotent: already-open is a no-op. Reads the catalog row rather than
     /// taking a config so a replica materializes exactly what was recorded.
     pub fn materialize_collection(&self, id: &Uuid) -> EngineResult<()> {
-        match &self.config.scope {
+        let scope = self.scope.read().clone();
+        match &scope {
             EngineScope::All => self.materialize_collection_partition(id, None),
             EngineScope::Shards(hosted) => {
                 let record = self
@@ -817,6 +877,48 @@ impl Engine {
     /// Lock ordering: the map write lock is held only long enough to remove the
     /// entry; the collection mutex is never held while another collection lock
     /// is live.
+    /// Drop every local partition and on-disk stem for a collection without
+    /// touching the catalog row.
+    ///
+    /// The cluster delete path writes a durable tombstone first (which removes
+    /// the row), then calls this. Scanning the WAL directory as well as the
+    /// in-memory map matters: a shard whose partition was never opened still
+    /// has a `.shard-N.wal` or checkpoint directory from an earlier run, and a
+    /// later re-create must not see it.
+    pub fn drop_collection_all(&self, id: &Uuid) -> EngineResult<()> {
+        let keys: Vec<PartitionKey> = {
+            let map = self.collections.read();
+            map.keys().filter(|k| k.id == *id).copied().collect()
+        };
+        for key in keys {
+            self.drop_collection_partition(id, key.shard)?;
+        }
+
+        let prefix = id.to_string();
+        let stem = format!("{prefix}.");
+        if let Ok(entries) = std::fs::read_dir(&self.wal_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name == prefix || name.starts_with(&stem) {
+                    let path = entry.path();
+                    let _ = if path.is_dir() {
+                        std::fs::remove_dir_all(path)
+                    } else {
+                        std::fs::remove_file(path)
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a collection id was deleted.
+    pub fn is_collection_tombstoned(&self, id: &Uuid) -> EngineResult<bool> {
+        Ok(self.catalog.is_collection_tombstoned(id)?)
+    }
+
+    /// Delete a collection from the catalog and drop every local partition.
     pub fn delete_collection(&self, id: &Uuid) -> EngineResult<()> {
         // Idempotent: a replayed removal, or a delete of a collection that was
         // never materialized on this node, still has a catalog row to clear.
@@ -837,6 +939,9 @@ impl Engine {
 
     /// Number of live records in the collection across all local partitions.
     pub fn count(&self, collection_id: &Uuid) -> EngineResult<u64> {
+        if self.catalog.is_collection_tombstoned(collection_id)? {
+            return Err(EngineError::CollectionNotFound(collection_id.to_string()));
+        }
         let partitions = self.collection_partitions(collection_id);
         if partitions.is_empty() {
             let coll = self.collection(collection_id)?;
@@ -870,7 +975,7 @@ impl Engine {
             let Some(record) = self.catalog.get_collection_by_id(collection_id)? else {
                 return Err(EngineError::CollectionNotFound(collection_id.to_string()));
             };
-            if !self.config.scope.owns(record.shard) {
+            if !self.scope.read().owns(record.shard) {
                 return Ok(None);
             }
             return Ok(Some(0));
@@ -1437,11 +1542,33 @@ impl Engine {
         limit: Option<usize>,
         offset: usize,
     ) -> EngineResult<Vec<Record>> {
+        if self.catalog.is_collection_tombstoned(collection_id)? {
+            return Err(EngineError::CollectionNotFound(collection_id.to_string()));
+        }
         let partitions = self.collection_partitions(collection_id);
-        if partitions.is_empty() || partitions.len() == 1 {
+        if partitions.is_empty() {
+            // No local partition yet. Resolve the collection's shard instead of
+            // assuming `None`: in a cluster a collection is keyed by `Some(shard)`
+            // even when it has only one partition, and opening `None` would
+            // materialize a second, empty partition.
+            let shard = self
+                .catalog
+                .get_collection_by_id(collection_id)?
+                .and_then(|record| record.shard);
             return self.get_records_partition(
                 collection_id,
-                None,
+                shard,
+                ids,
+                filter,
+                document,
+                limit,
+                offset,
+            );
+        }
+        if partitions.len() == 1 {
+            return self.get_records_partition(
+                collection_id,
+                partitions[0].0,
                 ids,
                 filter,
                 document,
@@ -1515,6 +1642,9 @@ impl Engine {
         k: usize,
         options: &QueryOptions,
     ) -> EngineResult<Vec<ScoredPoint>> {
+        if self.catalog.is_collection_tombstoned(collection_id)? {
+            return Err(EngineError::CollectionNotFound(collection_id.to_string()));
+        }
         let partitions = self.collection_partitions(collection_id);
         if partitions.is_empty() || partitions.len() == 1 {
             let coll = self.collection(collection_id)?;
@@ -1618,10 +1748,40 @@ impl Engine {
                  acknowledged writes"
             )));
         }
-        let coll = self.collection_partition(collection_id, shard)?;
+        // A batch that was committed before the collection was deleted is
+        // pre-delete history, not a request to recreate it. Skipping it makes
+        // a shard group's replay idempotent across a drop/re-create cycle.
+        if self.catalog.is_collection_tombstoned(collection_id)? {
+            return Ok(());
+        }
+        let coll = match self.collection_partition(collection_id, shard) {
+            Ok(coll) => coll,
+            // The delete can land between the check above and the lookup.
+            Err(EngineError::CollectionNotFound(_))
+                if self.catalog.is_collection_tombstoned(collection_id)? =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         let mut coll = coll.lock();
         if coll.config.dimension == 0 && dimension > 0 {
             coll.adopt_dimension(dimension)?;
+            // The leader persists the inferred dimension when it prepares the
+            // batch. Followers used to adopt it only in memory, so their
+            // catalog row stayed at zero and a WAL-only restart rebuilt a
+            // zero-dimensional index. Persist it here on every replica.
+            if let Err(e) = self
+                .catalog
+                .update_collection_dimension(collection_id, dimension)
+            {
+                tracing::warn!(
+                    collection = %collection_id,
+                    dimension,
+                    error = %e,
+                    "could not persist the inferred dimension on this replica"
+                );
+            }
         }
         for op in ops {
             coll.apply_operation(op, seq)?;
@@ -1648,18 +1808,28 @@ impl Engine {
         id: &Uuid,
         shard: Option<rekha_core::cluster::ShardId>,
     ) -> EngineResult<Arc<Mutex<Collection>>> {
+        if self.catalog.is_collection_tombstoned(id)? {
+            return Err(EngineError::CollectionNotFound(id.to_string()));
+        }
+        // Resolve the catalog row before choosing a partition key. A sharded
+        // collection is keyed by `Some(shard)`; callers that pass `None` (the
+        // legacy `get`/`count` path) previously created a second, empty
+        // partition keyed `None` beside the real one. That made `get`, `count`
+        // and `query` disagree, and a read could silently see only the
+        // checkpoint-era records.
+        let Some(record) = self.catalog.get_collection_by_id(id)? else {
+            return Err(EngineError::CollectionNotFound(id.to_string()));
+        };
+        let shard = shard.or(record.shard);
         let key = PartitionKey::new(*id, shard);
         if let Some(collection) = self.collections.read().get(&key).cloned() {
             return Ok(collection);
         }
 
-        let Some(record) = self.catalog.get_collection_by_id(id)? else {
-            return Err(EngineError::CollectionNotFound(id.to_string()));
-        };
-        if !self.config.scope.owns(shard.or(record.shard)) {
+        if !self.scope.read().owns(shard) {
             return Err(EngineError::NotReplica {
                 collection: id.to_string(),
-                shard: shard.or(record.shard),
+                shard,
             });
         }
         self.materialize_collection_partition(id, shard)?;
@@ -1685,34 +1855,7 @@ impl Engine {
     /// Clone the collection handle, releasing the map read lock before any
     /// collection mutex is taken (lock ordering: never nest collection locks).
     fn collection(&self, id: &Uuid) -> EngineResult<Arc<Mutex<Collection>>> {
-        let Some(record) = self.catalog.get_collection_by_id(id)? else {
-            return Err(EngineError::CollectionNotFound(id.to_string()));
-        };
-        if !self.config.scope.owns(record.shard) {
-            return Err(EngineError::NotReplica {
-                collection: id.to_string(),
-                shard: record.shard,
-            });
-        }
-        let key = PartitionKey::new(*id, record.shard);
-        if let Some(collection) = self.collections.read().get(&key).cloned() {
-            return Ok(collection);
-        }
-        for (k, c) in self.collections.read().iter() {
-            if k.id == *id {
-                return Ok(c.clone());
-            }
-        }
-        self.materialize_collection(id)?;
-        if let Some(collection) = self.collections.read().get(&key).cloned() {
-            return Ok(collection);
-        }
-        for (k, c) in self.collections.read().iter() {
-            if k.id == *id {
-                return Ok(c.clone());
-            }
-        }
-        Err(EngineError::CollectionNotFound(id.to_string()))
+        self.collection_partition(id, None)
     }
 
     /// The directory this engine owns: collection WALs, checkpoint generations,
@@ -2011,6 +2154,10 @@ impl rekha_cluster::EngineSnapshotProvider for Engine {
     ) -> Result<(), String> {
         let _ = self.catalog.delete_collection(collection_id);
         Engine::drop_collection_partition(self, collection_id, shard).map_err(|e| e.to_string())
+    }
+
+    fn drop_collection_all(&self, collection_id: &uuid::Uuid) -> Result<(), String> {
+        Engine::drop_collection_all(self, collection_id).map_err(|e| e.to_string())
     }
 
     fn reserve_tx_ids(

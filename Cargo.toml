@@ -6,6 +6,7 @@ members = [
     "crates/rekha-index",
     "crates/rekha-storage",
     "crates/rekha-wal",
+    "crates/rekha-auth",
     "crates/rekha-cluster",
     "crates/rekha-engine",
     "crates/rekha-api",

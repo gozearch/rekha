@@ -26,7 +26,6 @@ use rekha_engine::{Engine, EngineConfig, EngineScope};
 use rekha_storage::{LocalStorage, RedbCatalog};
 use tokio::sync::mpsc;
 
-const SECRET: &str = "sharded-harness-secret-0123456789";
 const SHARDS: u32 = 2;
 const DIM: usize = 4;
 
@@ -183,9 +182,11 @@ async fn start_cluster_inner(n: usize, seed_admin: bool, rf: usize) -> Started {
             }
         }
         let shards = Arc::new(ShardCluster::new(placement.clone()));
+        let auth = Arc::new(rekha_auth::AuthService::in_memory(Vec::new()));
 
         let mut metadata_sm = ClusterStateMachine::new();
         metadata_sm.set_catalog(engine.catalog());
+        metadata_sm.set_auth(auth.clone());
         metadata_sm.set_engine(engine.clone() as Arc<dyn rekha_cluster::EngineSnapshotProvider>);
         metadata_sm.set_shards(shards.clone(), dir.path().join("placement"));
 
@@ -229,12 +230,13 @@ async fn start_cluster_inner(n: usize, seed_admin: bool, rf: usize) -> Started {
                     tenant: "default_tenant".into(),
                     database: "default_database".into(),
                     api_key: None,
-                    cluster_secret: Some(SECRET.into()),
                     pepper: Vec::new(),
                     allow_open_mode: true,
                 },
             )
+            .with_auth(auth)
             .with_peer_directory(directory.clone())
+            .with_internal_loopback(true)
             .with_data_via_log(true)
             .with_node_id(id)
             .with_raft_config(config.clone())
@@ -514,9 +516,7 @@ async fn both_shard_groups_report_a_leader_and_the_nodes_agree() {
 // ---------------------------------------------------------------------------
 
 fn internal(node: &Node, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-    client()
-        .request(method, format!("{}{path}", node.base))
-        .header("x-rekha-cluster-secret", SECRET)
+    client().request(method, format!("{}{path}", node.base))
 }
 
 async fn internal_get(node: &Node, path: &str) -> reqwest::Response {
@@ -535,15 +535,8 @@ async fn internal_post(node: &Node, path: &str, body: serde_json::Value) -> reqw
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn internal_routes_require_the_cluster_secret() {
+async fn internal_routes_are_reachable_on_the_loopback_listener() {
     let nodes = start_cluster(2).await;
-    let resp = client()
-        .get(format!("{}/internal/cluster/membership", nodes[0].base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 401, "internal routes fail closed");
-
     let resp = internal_get(&nodes[0], "/internal/cluster/membership").await;
     assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
 }
@@ -1300,7 +1293,6 @@ async fn a_rebalancer_tick_records_a_skipped_promotion_and_reconciles_owners() {
         &nodes[follower_index].shards,
         &nodes[follower_index].peers,
         &client(),
-        Some(SECRET),
     )
     .await;
 
@@ -1322,7 +1314,6 @@ async fn a_rebalancer_tick_records_a_skipped_promotion_and_reconciles_owners() {
             &nodes[leader_index].shards,
             &nodes[leader_index].peers,
             &client(),
-            Some(SECRET),
         )
         .await;
     }

@@ -9,14 +9,13 @@ mod common;
 
 use std::process::Command;
 
-use common::{KEY, SECRET, SERIAL, free_port, post_json, spawn_cluster, temp_dir, wait_ready};
+use common::{KEY, SERIAL, free_port, post_json, spawn_cluster, temp_dir, wait_ready};
 use serde_json::json;
 
 fn rekha(args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_rekha"))
         .args(args)
         .env("REKHA_API_KEY", KEY)
-        .env("REKHA_CLUSTER_SECRET", SECRET)
         .env("RUST_LOG", "error")
         .output()
         .expect("run rekha");

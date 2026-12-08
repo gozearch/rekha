@@ -8,7 +8,6 @@ pub struct ServerConfig {
     pub tenant: String,
     pub database: String,
     pub api_key: Option<String>,
-    pub cluster_secret: Option<String>,
     pub pepper: Vec<u8>,
     pub allow_open_mode: bool,
 }
@@ -22,9 +21,16 @@ pub struct AppState {
     pub database: String,
     pub raft: Option<Arc<openraft::Raft<rekha_cluster::RaftTypeConfig>>>,
     pub api_key: Option<String>,
-    pub cluster_secret: Option<String>,
+    /// Authentication and authorization state.
+    pub auth: Arc<rekha_auth::AuthService>,
     pub pepper: Vec<u8>,
     pub allow_open_mode: bool,
+    /// True when the internal listener terminated TLS with client auth.
+    pub internal_tls: bool,
+    /// True when the internal listener is bound to loopback. A local-only
+    /// cluster needs no transport credential because only this machine can
+    /// reach the internal routes.
+    pub internal_loopback: bool,
     /// Where the other nodes live, for forwarding writes to the leader.
     ///
     /// Empty in single-node mode. Seeded from `--peers` and extended by
@@ -42,8 +48,8 @@ pub struct AppState {
     /// a write is legal, this only decides whether to forward it first.
     pub leader: Option<rekha_cluster::LeaderTracker>,
     /// Raised when a committed entry could not be applied. A node in this state
-    /// must stop reporting readiness.
-    pub apply_failure: Arc<AtomicBool>,
+    /// must stop serving: every route other than `/health` and `/ready` refuses.
+    pub apply_failure: Arc<rekha_cluster::ApplyFailureState>,
     /// Whether the cluster's bootstrap credentials are applied on this node.
     ///
     /// Until they are, a request can authenticate as the bootstrap user and
@@ -89,6 +95,12 @@ pub struct AppState {
     /// see the same length and one would overwrite the other. Snapshot transfers
     /// are rare (a replica rejoining), so one lock for all of them is enough.
     pub snapshot_staging: tokio::sync::Mutex<()>,
+    /// Serialises id assignment and admission for concurrent `join` requests.
+    ///
+    /// Without it, two joiners that arrive together both read the same
+    /// `max_known` and are assigned the same id, so one overwrites the other's
+    /// address and the loser never catches up.
+    pub join_lock: tokio::sync::Mutex<()>,
     pub node_id: Option<u64>,
     pub raft_config: Option<Arc<openraft::Config>>,
 }
@@ -136,19 +148,22 @@ impl AppState {
             database: config.database,
             raft,
             api_key: config.api_key,
-            cluster_secret: config.cluster_secret,
+            auth: Arc::new(rekha_auth::AuthService::in_memory(config.pepper.clone())),
             pepper: config.pepper,
             allow_open_mode: config.allow_open_mode,
+            internal_tls: false,
+            internal_loopback: false,
             peers: rekha_cluster::PeerDirectory::default(),
             http: shared_http_client(),
             leader: None,
-            apply_failure: Arc::new(AtomicBool::new(false)),
+            apply_failure: Arc::new(rekha_cluster::ApplyFailureState::new()),
             bootstrap_ready: Arc::new(AtomicBool::new(true)),
             data_via_log: false,
             shards: None,
             placement_cache: tokio::sync::Mutex::new(None),
             write_locks: parking_lot::Mutex::new(HashMap::new()),
             snapshot_staging: tokio::sync::Mutex::new(()),
+            join_lock: tokio::sync::Mutex::new(()),
             node_id: None,
             raft_config: None,
         }
@@ -156,6 +171,33 @@ impl AppState {
 
     pub fn with_node_id(mut self, node_id: u64) -> Self {
         self.node_id = Some(node_id);
+        self
+    }
+
+    /// Attach the durable auth service. Without it, `new` uses an in-memory
+    /// store, which is only appropriate for tests.
+    pub fn with_auth(mut self, auth: Arc<rekha_auth::AuthService>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// Declare that the internal listener terminates mTLS with a client
+    /// certificate verified against the cluster CA.
+    pub fn with_internal_tls(mut self, enabled: bool) -> Self {
+        self.internal_tls = enabled;
+        self
+    }
+
+    /// Declare that the internal listener is loopback-only. A local-only
+    /// cluster then needs no transport credential.
+    pub fn with_internal_loopback(mut self, enabled: bool) -> Self {
+        self.internal_loopback = enabled;
+        self
+    }
+
+    /// Use a peer HTTP client carrying this node's mTLS identity.
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http = client;
         self
     }
 
@@ -306,10 +348,12 @@ impl AppState {
         }
     }
 
-    /// Share the flag the state machine raises when a committed entry cannot be
-    /// applied.
-    pub fn with_apply_failure_flag(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.apply_failure = flag;
+    /// Share the state machine's apply-failure state.
+    pub fn with_apply_failure_state(
+        mut self,
+        state: Arc<rekha_cluster::ApplyFailureState>,
+    ) -> Self {
+        self.apply_failure = state;
         self
     }
 
@@ -354,12 +398,11 @@ impl AppState {
         targets
     }
 
-    /// Build an internal HTTP POST request with cluster secret header attached.
+    /// Build an internal HTTP POST request.
+    ///
+    /// Internal peers authenticate at the transport layer (mTLS) or are
+    /// loopback-only, so no per-request credential is attached.
     pub(crate) fn internal_post(&self, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
-        let mut req = self.http.post(url);
-        if let Some(ref secret) = self.cluster_secret {
-            req = req.header(crate::leadership::SECRET_HEADER, secret);
-        }
-        req
+        self.http.post(url)
     }
 }

@@ -71,12 +71,47 @@ pub struct UserRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyMeta {
+    /// Stable identifier for this key. Empty for rows written before key ids
+    /// existed. Only a key with an id can be revoked by id.
+    #[serde(default)]
+    pub id: String,
     /// Human label for the key (e.g. "ci-key").
     pub name: String,
     /// 32-byte hash of the API key.
     pub key_hash: [u8; 32],
     pub created_at_ms: u64,
+    /// When this key stops authenticating. `None` means it does not expire.
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+    /// When this key was revoked. A revoked key is rejected even if it has
+    /// not expired; the row is kept so the revocation is visible.
+    #[serde(default)]
+    pub revoked_at_ms: Option<u64>,
+    /// Reserved. Never updated on the request path, because that would be a
+    /// consensus write per request. Use audit logs/metrics instead.
+    #[serde(default)]
     pub last_used_ms: Option<u64>,
+}
+
+/// The lifecycle state of one API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStatus {
+    Active,
+    Expired,
+    Revoked,
+}
+
+impl KeyMeta {
+    /// Whether this key can authenticate at `now_ms`.
+    pub fn status(&self, now_ms: u64) -> KeyStatus {
+        if self.revoked_at_ms.is_some() {
+            KeyStatus::Revoked
+        } else if self.expires_at_ms.is_some_and(|expires| now_ms >= expires) {
+            KeyStatus::Expired
+        } else {
+            KeyStatus::Active
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +511,13 @@ fn native_route(method: &str, path: &str) -> Option<RouteAction> {
     }
     if path.starts_with("/api/v2/auth/") {
         return Some(auth_route(method, path));
+    }
+    if let Some(rest) = path.strip_prefix("/api/v2/cluster/") {
+        return Some(match (method, rest) {
+            ("GET", "membership") | ("GET", "placement") => action("cluster.read"),
+            ("POST", "add_learner") | ("POST", "remove_member") => action("cluster.admin"),
+            _ => RouteAction::Unmatched,
+        });
     }
 
     let rest = path.strip_prefix("/api/v2/collections/")?;

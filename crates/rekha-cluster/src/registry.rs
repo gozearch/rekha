@@ -29,6 +29,9 @@ pub struct RegistrySnapshot {
     pub databases: Vec<(String, String)>,
     /// Collection rows, including the shard each was placed on.
     pub collections: Vec<CollectionRecord>,
+    /// Deleted collection ids and the log index that deleted them.
+    #[serde(default)]
+    pub deleted_collections: Vec<(uuid::Uuid, u64)>,
     /// Users.
     pub users: Vec<UserRecord>,
     /// `(user_id, key)` for every API key.
@@ -76,6 +79,9 @@ impl RegistrySnapshot {
             tenants: catalog.list_tenants().map_err(|e| e.to_string())?,
             databases: catalog.list_databases().map_err(|e| e.to_string())?,
             collections: catalog.list_collections_all().map_err(|e| e.to_string())?,
+            deleted_collections: catalog
+                .list_deleted_collections()
+                .map_err(|e| e.to_string())?,
             users,
             keys,
             roles,
@@ -112,6 +118,11 @@ impl RegistrySnapshot {
                     .map(|_| ())
                     .map_err(|e| e.to_string()),
             )?;
+        }
+        for (id, deleted_at) in &self.deleted_collections {
+            catalog
+                .tombstone_collection(id, *deleted_at)
+                .map_err(|e| e.to_string())?;
         }
         // Roles before users' assignments, users before their keys.
         for role in &self.roles {

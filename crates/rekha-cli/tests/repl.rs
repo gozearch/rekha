@@ -12,7 +12,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use common::{KEY, SECRET, SERIAL, free_port, spawn_cluster, temp_dir, wait_ready};
+use serde_json::Value;
+
+use common::{KEY, SERIAL, free_port, spawn_cluster, temp_dir, wait_ready};
 
 struct Session {
     stdout: String,
@@ -29,13 +31,13 @@ async fn start_node() -> (common::Node, u16) {
     (node, ports[0])
 }
 
-fn run_script(port: u16, script: &str) -> Session {
+fn run_script_args(port: u16, script: &str, args: &[&str]) -> Session {
     let mut child = Command::new(env!("CARGO_BIN_EXE_rekha"))
         .arg("--url")
         .arg(format!("http://127.0.0.1:{port}"))
         .arg("repl")
+        .args(args)
         .env("REKHA_API_KEY", KEY)
-        .env("REKHA_CLUSTER_SECRET", SECRET)
         .env("RUST_LOG", "error")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -58,6 +60,10 @@ fn run_script(port: u16, script: &str) -> Session {
     }
 }
 
+fn run_script(port: u16, script: &str) -> Session {
+    run_script_args(port, script, &[])
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scripted_session_exercises_every_command() {
     let _guard = SERIAL.lock().await;
@@ -78,6 +84,10 @@ get
 query [1,0,0,0] 2
 upsert v1 [1,1,0,0] "doc updated"
 delete v2
+records 2
+nodes
+shards
+placement
 drop v3
 status
 cluster
@@ -105,10 +115,7 @@ exit
     );
     assert!(out.contains("Using collection 'demo'"), "{out}");
     assert!(out.contains("Added record 'v1' into 'demo'"), "{out}");
-    assert!(
-        out.contains("{\"count\":3} records in collection 'demo'"),
-        "{out}"
-    );
+    assert!(out.contains("3 records in collection 'demo'"), "{out}");
     assert!(
         out.contains("doc one"),
         "get must format the document: {out}"
@@ -118,11 +125,21 @@ exit
         "get prints the row count: {out}"
     );
     assert!(
-        out.contains("Empty set."),
-        "an empty get is explicit: {out}"
+        err.contains("Usage: get <id1>"),
+        "a get without ids is a usage error: {err}"
     );
     assert!(out.contains("DISTANCE"), "query prints a table: {out}");
     assert!(out.contains("Upserted record 'v1'"), "{out}");
+    assert!(
+        out.contains("(2 records, offset 0)"),
+        "records browses without ids: {out}"
+    );
+    assert!(out.contains("NODE"), "nodes prints a table: {out}");
+    assert!(out.contains("SHARD"), "shards prints a table: {out}");
+    assert!(
+        out.contains("Replication factor"),
+        "placement prints the topology: {out}"
+    );
     assert!(
         out.contains("Collection: demo"),
         "describe prints the collection: {out}"
@@ -200,7 +217,6 @@ async fn a_bad_initial_collection_is_reported_but_the_repl_starts() {
         .arg("--collection")
         .arg("absent")
         .env("REKHA_API_KEY", KEY)
-        .env("REKHA_CLUSTER_SECRET", SECRET)
         .env("RUST_LOG", "error")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -250,9 +266,9 @@ exit
     let err = &session.stderr;
     assert!(session.success, "{err}");
     assert!(err.contains("Invalid vector number"), "{err}");
-    assert!(err.contains("Error parsing metadata JSON"), "{err}");
-    assert!(err.contains("Error parsing where JSON filter"), "{err}");
-    assert!(err.contains("Error parsing query embedding"), "{err}");
+    assert!(err.contains("parsing metadata JSON"), "{err}");
+    assert!(err.contains("parsing where JSON filter"), "{err}");
+    assert!(err.contains("parsing query embedding"), "{err}");
     assert!(err.contains("Error:"), "{err}");
     assert!(err.contains("node_id must be a positive integer"), "{err}");
     assert!(
@@ -260,4 +276,37 @@ exit
         "{}",
         session.stdout
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn json_mode_emits_one_object_per_command() {
+    let _guard = SERIAL.lock().await;
+    let (_node, port) = start_node().await;
+
+    let script = "\
+status
+nodes
+shards
+placement
+membership
+collections
+exit
+";
+    let session = run_script_args(port, script, &["--json"]);
+    assert!(session.success, "{}", session.stderr);
+    let values: Vec<Value> = session
+        .stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON: {line:?}: {e}"))
+        })
+        .collect();
+    assert_eq!(values.len(), 6, "stdout:\n{}", session.stdout);
+    assert_eq!(values[0]["ready"], Value::Bool(true));
+    assert!(values[1]["nodes"].is_array());
+    assert!(values[2]["shards"].is_array());
+    assert!(values[3]["shard_count"].is_number());
+    assert!(values[4]["membership"]["voters"].is_array());
+    assert!(values[5].is_array(), "collections is a JSON array");
 }

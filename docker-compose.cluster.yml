@@ -1,23 +1,26 @@
-# A three-node development cluster.
+# A three-node development cluster over mutual TLS.
 #
-# This is the topology the README promises, wired the way the binary actually
-# expects it:
+# A cluster is one `init` plus any number of `join --adv-address` commands.
+# There is no shared secret: peers authenticate with the node certificate.
 #
-#   * peers are `id@internal-addr`, not positional;
-#   * exactly one node bootstraps the cluster;
-#   * every node has the same cluster secret;
-#   * Raft and forwarded writes use the internal listener (9000), while the
-#     public API stays on 8000.
+# Generate the CA and one certificate per node first:
 #
-# Supply two secrets from your environment; never commit them:
+#   mkdir -p certs
+#   rekha ca init --out certs
+#   for n in 1 2 3; do
+#     rekha cert issue --ca certs/ca.pem --ca-key certs/ca-key.pem \
+#       --addr "node$n:9000" --node-id "$n" --out "certs/node$n"
+#   done
+#   # The containers run as UID 10001; the private keys are written 0600.
+#   chmod -R a+rX certs
 #
-#   export REKHA_API_KEY="$(openssl rand -hex 16)"
-#   export REKHA_CLUSTER_SECRET="$(openssl rand -hex 32)"
 #   docker compose -f docker-compose.cluster.yml up -d --build
 #
-# This file is a development topology, not a production secret store. In
-# production use Docker secrets, Kubernetes Secrets, or your platform's secret
-# manager, and terminate TLS in front of the public listener.
+# The certificates are mounted at /certs. The advertised address is the
+# compose service name (`node1`, `node2`, `node3`), which is also the
+# certificate SAN.
+#
+# The first admin key is written to node1 at /data/bootstrap-admin.key (0600).
 
 x-rekha-node: &rekha-node
   build:
@@ -27,14 +30,7 @@ x-rekha-node: &rekha-node
   environment: &rekha-env
     REKHA_DATA_DIR: /data
     REKHA_PORT: "8000"
-    REKHA_INTERNAL_HOST: 0.0.0.0
     REKHA_INTERNAL_PORT: "9000"
-    # The internal listener is where Raft and forwarded writes go. Every node
-    # must be listed, including itself, and the string must be identical on all
-    # of them.
-    REKHA_PEERS: "1@node1:9000,2@node2:9000,3@node3:9000"
-    REKHA_API_KEY: ${REKHA_API_KEY:?set REKHA_API_KEY to at least 32 characters}
-    REKHA_CLUSTER_SECRET: ${REKHA_CLUSTER_SECRET:?set REKHA_CLUSTER_SECRET to at least 32 bytes}
     REKHA_WAL_DURABILITY: durable
     # Container scheduling is bursty: the 200 ms default heartbeat leaves Raft
     # RPCs a 150 ms soft deadline, which a busy runner misses. These are the
@@ -42,11 +38,15 @@ x-rekha-node: &rekha-node
     REKHA_HEARTBEAT_MS: "500"
     REKHA_ELECTION_MIN_MS: "1500"
     REKHA_ELECTION_MAX_MS: "3000"
-    RUST_LOG: info
+    REKHA_LOG: "info,openraft=warn"
+    REKHA_LOG_FORMAT: json
+  volumes:
+    - ./certs:/certs:ro
   healthcheck:
     # /ready, not /health: a node with no elected leader is alive but cannot
-    # serve, and the container should stay unhealthy until it can.
-    test: ["CMD", "curl", "-sf", "http://localhost:8000/ready"]
+    # serve, and the container should stay unhealthy until it can. -k is a
+    # local probe; the node's own certificate is not issued for localhost.
+    test: ["CMD", "curl", "-sfk", "https://localhost:8000/ready"]
     interval: 5s
     timeout: 3s
     retries: 12
@@ -55,34 +55,71 @@ x-rekha-node: &rekha-node
 services:
   node1:
     <<: *rekha-node
+    command:
+      - init
+      - --tls-ca
+      - /certs/ca.pem
+      - --tls-cert
+      - /certs/node1/node.pem
+      - --tls-key
+      - /certs/node1/node-key.pem
     ports:
       - "8001:8000"
     volumes:
       - node1-data:/data
+      - ./certs:/certs:ro
     environment:
       <<: *rekha-env
       REKHA_NODE_ID: "1"
-      REKHA_BOOTSTRAP: "true"
+      REKHA_ADVERTISE_ADDR: node1
 
   node2:
     <<: *rekha-node
+    command:
+      - join
+      - --adv-address
+      - node1:9000
+      - --tls-ca
+      - /certs/ca.pem
+      - --tls-cert
+      - /certs/node2/node.pem
+      - --tls-key
+      - /certs/node2/node-key.pem
     ports:
       - "8002:8000"
     volumes:
       - node2-data:/data
+      - ./certs:/certs:ro
     environment:
       <<: *rekha-env
       REKHA_NODE_ID: "2"
+      REKHA_ADVERTISE_ADDR: node2
+    depends_on:
+      - node1
 
   node3:
     <<: *rekha-node
+    command:
+      - join
+      - --adv-address
+      - node1:9000
+      - --tls-ca
+      - /certs/ca.pem
+      - --tls-cert
+      - /certs/node3/node.pem
+      - --tls-key
+      - /certs/node3/node-key.pem
     ports:
       - "8003:8000"
     volumes:
       - node3-data:/data
+      - ./certs:/certs:ro
     environment:
       <<: *rekha-env
       REKHA_NODE_ID: "3"
+      REKHA_ADVERTISE_ADDR: node3
+    depends_on:
+      - node1
 
 volumes:
   node1-data:

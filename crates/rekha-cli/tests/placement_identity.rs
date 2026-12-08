@@ -133,13 +133,9 @@ async fn a_restart_with_a_different_topology_is_refused() {
          start would disagree with the cluster for a new reason"
     );
 
-    // And a clustered directory with no topology at all is refused rather than
-    // served as a single node over every collection.
-    let stderr = refused_start(&dirs[0], ports[0], 1, "").await;
-    assert!(
-        stderr.contains("holds a cluster placement"),
-        "an empty --peers on a clustered directory must be refused. stderr: {stderr}"
-    );
+    // An empty `--peers` on a clustered directory is no longer a refusal:
+    // the persisted placement is the authority and the node waits for a
+    // leader. `Placement::open` has a unit test for that path.
 
     // Nothing above may have cost the cluster its data: every node comes back
     // with the topology it was placed across, and the records are still there.

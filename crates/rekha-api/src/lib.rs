@@ -10,6 +10,7 @@
 //! - [`internal`] implements the peer-facing Raft/shard RPCs.
 //! - [`shard`] holds the shard routing and two-phase-commit dispatch.
 //! - [`collection_ops`] holds the write path that talks to consensus.
+//! - `ui` owns the embedded operator console and its static asset boundary.
 //! - [`error`], [`validation`], [`models`], [`authz`] are the shared seams.
 
 pub mod auth_routes;
@@ -30,6 +31,7 @@ mod runtime;
 mod shard;
 mod state;
 mod stats;
+mod ui;
 mod validation;
 
 /// Imports shared by every module in this crate.

@@ -8,6 +8,14 @@
 #
 # Logs:
 #   journalctl --user -u rekha -f
+#
+# UI:
+#   http://localhost:8000/ui/
+#
+# The first admin key is written to /data/bootstrap-admin.key:
+#   podman exec rekha cat /data/bootstrap-admin.key
+# The server ignores REKHA_API_KEY (it is a client-side CLI credential), so no
+# server-side API key is configured here.
 
 [Container]
 Image=ghcr.io/gozearch/rekha:latest
@@ -16,9 +24,9 @@ PublishPort=8000:8000
 Volume=rekha-data.volume:/data
 Environment=REKHA_DATA_DIR=/data
 Environment=REKHA_PORT=8000
-# Replace this, or point EnvironmentFile= at a mode-0600 file outside the
-# repository. A container bound to 0.0.0.0 does not run in open mode.
-Environment=REKHA_API_KEY=replace-me-with-32-random-characters
+Environment=REKHA_WAL_DURABILITY=durable
+Environment=REKHA_LOG=info,openraft=warn
+Environment=REKHA_LOG_FORMAT=json
 Restart=unless-stopped
 HealthCmd=curl -sf http://localhost:8000/ready || exit 1
 HealthInterval=5s

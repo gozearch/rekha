@@ -3921,6 +3921,118 @@ fn a_replica_opens_its_collections_and_a_non_replica_refuses_them() {
 }
 
 #[test]
+fn a_promoted_replica_can_adopt_a_shard_without_reopening() {
+    let config = CollectionConfig::new("late".into(), DIM, Distance::L2);
+    let shard = ShardId(3);
+    let dir = TempDir::new().unwrap();
+    let engine = engine_with_rows(&dir, &[], &[(&config, shard)]);
+
+    match engine.count(&config.id) {
+        Err(EngineError::NotReplica { .. }) => {}
+        other => panic!("a learner must refuse data before promotion: {other:?}"),
+    }
+
+    // Promotion starts the shard group asynchronously and widens the engine's
+    // live scope; no restart should be needed for the first local write.
+    engine.allow_shard(shard);
+    assert_eq!(engine.count(&config.id).unwrap(), 0);
+
+    let mut rng = Lcg::new(11);
+    let ids: Vec<Id> = vec!["late-1".into()];
+    let embeddings = vec![rand_embedding(&mut rng, DIM)];
+    engine
+        .add(&config.id, &ids, &embeddings, None, None)
+        .expect("the promoted replica owns shard 3 and must accept the write");
+    assert_eq!(engine.count_local(&config.id).unwrap(), Some(1));
+
+    engine.disallow_shard(shard);
+    engine.drop_shard(shard).unwrap();
+    assert!(matches!(
+        engine.count(&config.id),
+        Err(EngineError::NotReplica { .. })
+    ));
+}
+
+#[test]
+fn a_committed_batch_persists_the_inferred_dimension_on_every_replica() {
+    let dir = TempDir::new().unwrap();
+    let catalog: Arc<dyn Catalog> =
+        Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(LocalStorage::new(dir.path().join("objects")));
+    let shard = ShardId(2);
+    let config = CollectionConfig::new("dims".into(), 0, Distance::L2);
+    catalog.record_collection(&config, Some(shard)).unwrap();
+
+    let engine = Engine::open(
+        catalog.clone(),
+        storage,
+        dir.path().join("wal"),
+        EngineConfig {
+            node_id: 2,
+            scope: rekha_engine::EngineScope::Shards(vec![shard]),
+            durability: Durability::Durable,
+            apply_mode: rekha_engine::ApplyMode::Committed,
+            epoch: Epoch(0),
+        },
+    )
+    .unwrap();
+
+    let ops = vec![rekha_core::op::Operation::Add {
+        id: "a".into(),
+        embedding: rand_embedding(&mut Lcg::new(3), 4),
+        metadata: None,
+        document: None,
+    }];
+    engine
+        .apply_committed_partition(&config.id, Some(shard), &ops, 1, 4)
+        .unwrap();
+
+    let record = catalog.get_collection_by_id(&config.id).unwrap().unwrap();
+    assert_eq!(
+        record.config.dimension, 4,
+        "a follower must persist the width it adopted, or its next restart re-opens at zero"
+    );
+}
+
+#[test]
+fn a_single_node_reopening_a_zero_dimension_row_infers_the_width_from_the_wal() {
+    let dir = TempDir::new().unwrap();
+    let catalog: Arc<dyn Catalog> =
+        Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(LocalStorage::new(dir.path().join("objects")));
+    let mut config = CollectionConfig::new("wal-dims".into(), 0, Distance::L2);
+    config.hnsw.sync_threshold = 1_000_000;
+    catalog.record_collection(&config, None).unwrap();
+
+    {
+        let engine = Engine::open(
+            catalog.clone(),
+            storage.clone(),
+            dir.path().join("wal"),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        let embedding = rand_embedding(&mut Lcg::new(5), 4);
+        engine
+            .add(&config.id, &["a".into()], &[embedding], None, None)
+            .unwrap();
+    }
+
+    // Simulate a crash before the inferred width reached the catalog row. The
+    // WAL is still the source of truth, so reopening must recover the width
+    // before flushing the buffer into a zero-dimensional index.
+    catalog.update_collection_dimension(&config.id, 0).unwrap();
+    let engine = Engine::open(
+        catalog,
+        storage,
+        dir.path().join("wal"),
+        EngineConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(engine.count(&config.id).unwrap(), 1);
+}
+
+#[test]
 fn recording_a_collection_does_not_create_data_files() {
     let dir = TempDir::new().unwrap();
     let config = CollectionConfig::new("metadata-only".into(), DIM, Distance::L2);

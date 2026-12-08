@@ -35,7 +35,6 @@ COLLECTIONS=${2:-120}
 BASE=${REKHA_SCALE_DIR:-/tmp/rekha-scale}
 BIN=${REKHA_BIN:-./target/debug/rekha}
 KEY=scale-key-0123456789abcdef0123456
-SECRET=scale-secret-0123456789abcdef0123456789
 DIM=8
 PORT_BASE=${REKHA_SCALE_PORT_BASE:-21100}
 # Shard count is what every collection id was hashed by, so it is a creation
@@ -45,6 +44,7 @@ SHARDS=${REKHA_SCALE_SHARDS:-$((NODES * 4))}
 
 rm -rf "$BASE"
 mkdir -p "$BASE"
+printf '%s' "$KEY" > "$BASE/admin.key"
 
 pids=()
 data_dirs=()
@@ -67,9 +67,9 @@ echo "== starting $NODES nodes, $COLLECTIONS collections, shards=$SHARDS =="
 for i in $(seq 1 "$NODES"); do
   port=$((PORT_BASE + i))
   dir="$BASE/n$i"
-  args=(serve --data-dir "$dir" --host 127.0.0.1 --port "$port" --node-id "$i" --peers "$peers" --shards "$SHARDS")
+  args=(init --data-dir "$dir" --port "$port" --node-id "$i" --peers "$peers" --shards "$SHARDS" --admin-key-file "$BASE/admin.key" --bootstrap-key-ttl 0)
   [ "$i" = 1 ] && args+=(--bootstrap)
-  REKHA_API_KEY="$KEY" REKHA_CLUSTER_SECRET="$SECRET" \
+  REKHA_API_KEY="$KEY" \
   REKHA_HEARTBEAT_MS=200 REKHA_ELECTION_MIN_MS=800 REKHA_ELECTION_MAX_MS=1600 \
   RUST_LOG=error "$BIN" "${args[@]}" >"$BASE/n$i.log" 2>&1 &
   pids+=($!)
@@ -102,7 +102,7 @@ all_shards_led() {
     port=$((PORT_BASE + i))
     while IFS=$'\t' read -r shard leader; do
       [ -n "$shard" ] && [ "$leader" != "null" ] && led[$shard]=1
-    done < <(curl -sf -H "x-rekha-cluster-secret: $SECRET" \
+    done < <(curl -sf \
       "http://127.0.0.1:$port/internal/cluster/membership" 2>/dev/null |
       python3 -c '
 import json,sys
@@ -181,7 +181,7 @@ if [ "$NODES" -ge 6 ] && [ "$spread" -gt 2 ]; then
 fi
 
 # Kill the metadata leader and require the cluster to keep accepting writes.
-meta_leader=$(curl -sf -H "x-rekha-cluster-secret: $SECRET" \
+meta_leader=$(curl -sf \
   "http://127.0.0.1:$((PORT_BASE + 2))/internal/cluster/membership" |
   python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["leader"])') || {
   echo "FAIL: could not read the metadata leader"; exit 1; }

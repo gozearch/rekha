@@ -32,7 +32,6 @@ fn app_state() -> (TempDir, AppState) {
                 tenant: "default_tenant".into(),
                 database: "default_database".into(),
                 api_key: None,
-                cluster_secret: None,
                 pepper: Vec::new(),
                 allow_open_mode: true,
             },
@@ -66,8 +65,16 @@ async fn a_healthy_node_reports_ready_with_its_durability() {
 #[tokio::test]
 async fn a_diverged_node_is_not_ready_whatever_else_it_reports() {
     let (_dir, state) = app_state();
-    let flag = Arc::new(AtomicBool::new(true));
-    let (status, body) = ready(state.with_apply_failure_flag(flag)).await;
+    let failures = Arc::new(rekha_cluster::ApplyFailureState::new());
+    failures.record(rekha_cluster::ApplyFailure {
+        group: "metadata".into(),
+        role: "metadata".into(),
+        collection_id: None,
+        index: 7,
+        term: 2,
+        error: "injected apply failure".into(),
+    });
+    let (status, body) = ready(state.with_apply_failure_state(failures)).await;
     assert_eq!(status, 503);
     assert_eq!(body["ready"], false);
     assert!(
@@ -77,17 +84,48 @@ async fn a_diverged_node_is_not_ready_whatever_else_it_reports() {
             .contains("could not be applied"),
         "{body}"
     );
+    assert_eq!(body["apply_failure"]["index"], 7, "{body}");
+}
+
+#[tokio::test]
+async fn a_failed_apply_refuses_data_routes_but_keeps_liveness() {
+    let (_dir, state) = app_state();
+    let failures = Arc::new(rekha_cluster::ApplyFailureState::new());
+    failures.record(rekha_cluster::ApplyFailure {
+        group: "shard:4".into(),
+        role: "shard:4".into(),
+        collection_id: None,
+        index: 9,
+        term: 3,
+        error: "injected".into(),
+    });
+    let server = TestServer::new(router(Arc::new(state.with_apply_failure_state(failures))));
+
+    let health = server.get("/health").await;
+    assert_eq!(health.status_code(), 200, "liveness is not readiness");
+
+    let ready = server.get("/ready").await;
+    assert_eq!(ready.status_code(), 503);
+
+    let data = server.get("/api/v2/collections").await;
+    assert_eq!(
+        data.status_code(),
+        503,
+        "a diverged node must not answer a data route"
+    );
+    let body: serde_json::Value = data.json();
+    assert_eq!(body["apply_failure"]["index"], 9, "{body}");
 }
 
 #[tokio::test]
 async fn a_node_whose_bootstrap_credentials_have_not_applied_is_not_ready() {
     let (_dir, state) = app_state();
     let bootstrap = Arc::new(AtomicBool::new(false));
-    let flag = Arc::new(AtomicBool::new(false));
+    let failures = Arc::new(rekha_cluster::ApplyFailureState::new());
     let (status, body) = ready(
         state
             .with_bootstrap_ready_flag(bootstrap)
-            .with_apply_failure_flag(flag),
+            .with_apply_failure_state(failures),
     )
     .await;
     assert_eq!(status, 503);

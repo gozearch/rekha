@@ -1,0 +1,50 @@
+# Podman Compose — single-node RekhaDB, including the embedded operator UI.
+#
+# Usage:
+#   podman compose -f podman/compose.yml up -d --build
+#   podman exec rekha cat /data/bootstrap-admin.key
+#   # open http://127.0.0.1:8000/ui/ and paste that key
+#
+# `podman-compose` works too:
+#   podman-compose -f podman/compose.yml up -d --build
+#
+# The UI is served by the node on the same public port as the API; there is no
+# separate frontend container. `/ui/` is public static HTML/JS/CSS, while every
+# `/api/v2/...` request still needs the key.
+#
+# This is a single-node development topology. For a multi-node cluster use
+# `docker-compose.cluster.yml` with Podman Compose and the mTLS certificates
+# described in that file. A container without TLS is local-only: its internal
+# listener binds loopback, so another container cannot join it.
+
+name: rekha
+
+services:
+  rekha:
+    build:
+      context: ..
+      dockerfile: Containerfile
+    image: localhost/rekha:dev
+    container_name: rekha
+    command: ["init"]
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - rekha-data:/data
+    environment:
+      REKHA_DATA_DIR: /data
+      REKHA_PORT: "8000"
+      REKHA_WAL_DURABILITY: durable
+      REKHA_LOG: "info,openraft=warn"
+      REKHA_LOG_FORMAT: json
+    healthcheck:
+      # /ready, not /health: a node without a leader is alive but cannot serve.
+      test: ["CMD", "curl", "-sf", "http://localhost:8000/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  rekha-data:

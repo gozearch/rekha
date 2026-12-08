@@ -11,6 +11,7 @@ publish = false
 rekha-core = { path = "../rekha-core" }
 rekha-engine = { path = "../rekha-engine" }
 rekha-storage = { path = "../rekha-storage" }
+rekha-auth = { path = "../rekha-auth" }
 rekha-cluster = { path = "../rekha-cluster" }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }

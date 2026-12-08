@@ -2,21 +2,23 @@ Thank you for installing RekhaDB!
 
 Your production RekhaDB cluster is being deployed with {{ .Values.replicaCount }} replicas.
 
-1. Get the admin API key:
+1. Get the admin API key from the bootstrap node:
 
-  export REKHA_API_KEY=$(kubectl get secret --namespace {{ .Release.Namespace }} {{ include "rekha.secretName" . }} -o jsonpath="{.data.REKHA_API_KEY}" | base64 --decode)
+  export REKHA_API_KEY=$(kubectl exec --namespace {{ .Release.Namespace }} {{ include "rekha.fullname" . }}-0 -- cat /data/bootstrap-admin.key)
 
 2. Forward the public client API port to your local workstation:
 
   kubectl port-forward --namespace {{ .Release.Namespace }} svc/{{ include "rekha.fullname" . }} 8000:{{ .Values.service.port }}
 
-3. In another terminal, verify cluster readiness:
+3. In another terminal, verify cluster readiness (the public listener is TLS;
+   `-k` skips verification for this local probe):
 
-  curl -i -H "x-chroma-token: $REKHA_API_KEY" http://127.0.0.1:8000/ready
+  curl -k -i -H "x-chroma-token: $REKHA_API_KEY" https://127.0.0.1:8000/ready
 
-4. Check cluster membership and shard distribution:
+4. Check cluster membership and shard distribution. Point `REKHA_TLS_CA` at the
+   CA certificate from the `tls.existingSecret`:
 
-  rekha --url http://127.0.0.1:8000 membership list
+  REKHA_TLS_CA=ca.pem rekha --url https://127.0.0.1:8000 membership list
 
 5. Dynamically scale out the cluster (no restart or manual re-peering required):
 

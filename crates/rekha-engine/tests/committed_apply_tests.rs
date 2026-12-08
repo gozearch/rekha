@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use rekha_core::cluster::Epoch;
+use rekha_core::cluster::{Epoch, ShardId};
 use rekha_core::config::CollectionConfig;
 use rekha_core::op::Operation;
 use rekha_core::types::{Distance, Embedding};
@@ -169,5 +169,87 @@ fn apply_committed_rejects_an_unknown_collection() {
         engine
             .apply_committed(&Uuid::new_v4(), &[add("a", 1.0)], 1, DIM)
             .is_err()
+    );
+}
+
+#[test]
+fn apply_committed_skips_a_tombstoned_collection() {
+    let dir = TempDir::new().unwrap();
+    let engine = open_engine(&dir, ApplyMode::Committed);
+    let cid = Uuid::new_v4();
+    create(&engine, cid, 100);
+
+    engine.catalog().tombstone_collection(&cid, 5).unwrap();
+    // Replaying a batch that was committed before the delete must be a
+    // harmless no-op, not a CollectionNotFound that stops the node.
+    engine
+        .apply_committed(&cid, &[add("a", 1.0)], 6, DIM)
+        .unwrap();
+
+    assert!(engine.is_collection_tombstoned(&cid).unwrap());
+    assert!(engine.count(&cid).is_err(), "the live row is gone");
+}
+
+/// A clustered collection is stored under `Some(shard)`. The legacy read paths
+/// (`count`, `get`, `query`) pass no shard, so they must resolve the collection's
+/// recorded shard instead of opening a second, empty partition keyed `None`.
+#[test]
+fn sharded_collection_reads_resolve_the_recorded_shard() {
+    let dir = TempDir::new().unwrap();
+    let catalog: Arc<dyn Catalog> =
+        Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).unwrap());
+    let storage: Arc<dyn Storage> = Arc::new(LocalStorage::new(dir.path().join("objects")));
+    let engine = Engine::open(
+        catalog,
+        storage,
+        dir.path().join("wal"),
+        EngineConfig {
+            node_id: 1,
+            scope: rekha_engine::EngineScope::Shards(vec![ShardId(1)]),
+            durability: Durability::Durable,
+            epoch: Epoch(0),
+            apply_mode: ApplyMode::Committed,
+        },
+    )
+    .unwrap();
+
+    let cid = Uuid::new_v4();
+    let mut config = CollectionConfig::new("docs".into(), DIM, Distance::L2);
+    config.id = cid;
+    config.hnsw.batch_size = 100;
+    engine.record_collection(&config, Some(ShardId(1))).unwrap();
+
+    let ops: Vec<Operation> = (0..3).map(|i| add(&format!("id-{i}"), i as f32)).collect();
+    engine
+        .apply_committed_partition(&cid, Some(ShardId(1)), &ops, 7, DIM)
+        .unwrap();
+
+    // Every one of these used to materialize an empty `None` partition.
+    assert_eq!(engine.count(&cid).unwrap(), 3);
+    assert_eq!(engine.count_partition(&cid, None).unwrap(), 3);
+    assert_eq!(
+        engine
+            .get_records(&cid, None, None, None, None, 0)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(engine.get(&cid, &["id-0".to_string()]).unwrap()[0].is_some());
+    assert_eq!(
+        engine
+            .query(
+                &cid,
+                &vector(1.0),
+                2,
+                &rekha_engine::QueryOptions {
+                    where_document: None,
+                    ef: 0,
+                    where_filter: None,
+                    oversampling: 4,
+                },
+            )
+            .unwrap()
+            .len(),
+        2
     );
 }

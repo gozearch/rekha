@@ -72,20 +72,6 @@ pub(crate) fn decide_promotion(
     }
 }
 
-/// Attach the cluster secret to an internal request, if one is configured.
-///
-/// Internal routes fail closed without it; the three reconciler call sites
-/// share this rather than repeating the conditional header.
-fn with_secret(
-    req: reqwest::RequestBuilder,
-    cluster_secret: Option<&str>,
-) -> reqwest::RequestBuilder {
-    match cluster_secret {
-        Some(secret) => req.header("x-rekha-cluster-secret", secret),
-        None => req,
-    }
-}
-
 /// Record one promotion attempt for observability.
 fn record_promotion_attempt(
     shards: &ShardCluster,
@@ -110,7 +96,7 @@ fn record_promotion_attempt(
         .set(lag as f64);
     }
     shards.record_promotion_attempt(group, node, lag, outcome);
-    tracing::info!(group, node, lag, outcome, "promotion attempt");
+    tracing::debug!(target: "rekha::node", group, node, lag, outcome, "promotion attempt");
 }
 
 /// Reconcile shard groups led by this local node towards target placement.
@@ -226,7 +212,6 @@ pub async fn run_rebalancer_tick(
     shards: &Arc<ShardCluster>,
     peers: &PeerDirectory,
     http: &reqwest::Client,
-    cluster_secret: Option<&str>,
 ) {
     // 1. Shards led by this node reconcile their Raft membership
     reconcile_local_shard_leaders(node_id, shards).await;
@@ -259,23 +244,43 @@ pub async fn run_rebalancer_tick(
             PromotionDecision::Promote { lag } => {
                 let mut new_voters = current_voters.clone();
                 new_voters.insert(learner);
-                if raft
-                    .change_membership(new_voters.clone(), true)
-                    .await
-                    .is_ok()
-                {
+                // A membership change waits for the new voter to acknowledge the
+                // new configuration. A learner that is still starting (or whose
+                // listener is not up yet) would otherwise block this tick — and
+                // the reconciler with it — for as long as the Raft core waits.
+                // Bound it, record the failure, and retry on the next tick.
+                let promoted = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    raft.change_membership(new_voters.clone(), true),
+                )
+                .await;
+                if matches!(promoted, Ok(Ok(_))) {
                     record_promotion_attempt(shards, "metadata", learner, lag, "promoted");
                     tracing::info!(learner, "auto-promoted learner to voter in metadata group");
                     let voter_vec: Vec<u64> = new_voters.into_iter().collect();
-                    if let Err(e) = raft
-                        .client_write(ClusterOperation::SetVoters {
+                    let recorded = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        raft.client_write(ClusterOperation::SetVoters {
                             voters: voter_vec.clone(),
-                        })
-                        .await
-                    {
-                        tracing::error!(learner, %e, "failed to record SetVoters in consensus log");
+                        }),
+                    )
+                    .await;
+                    if !matches!(recorded, Ok(Ok(_))) {
+                        tracing::error!(
+                            learner,
+                            "failed to record SetVoters in consensus log within 5s"
+                        );
                     }
                 } else {
+                    match &promoted {
+                        Ok(Err(e)) => {
+                            tracing::warn!(learner, %e, "promotion failed; will retry");
+                        }
+                        Err(_) => {
+                            tracing::warn!(learner, "promotion timed out; will retry");
+                        }
+                        Ok(Ok(_)) => {}
+                    }
                     record_promotion_attempt(shards, "metadata", learner, lag, "error");
                 }
             }
@@ -303,13 +308,10 @@ pub async fn run_rebalancer_tick(
                 if !current_owners.contains(&new_node)
                     && let Some(url) = peers.url(new_node)
                 {
-                    let req = with_secret(
-                        http.post(format!(
-                            "{url}/internal/cluster/shard/{}/ensure_started",
-                            shard.0
-                        )),
-                        cluster_secret,
-                    );
+                    let req = http.post(format!(
+                        "{url}/internal/cluster/shard/{}/ensure_started",
+                        shard.0
+                    ));
                     let _ = req.send().await;
                 }
             }
@@ -328,13 +330,10 @@ pub async fn run_rebalancer_tick(
                 let mut match_found = false;
                 for &owner in &target_owners {
                     if let Some(url) = peers.url(owner) {
-                        let req = with_secret(
-                            http.get(format!(
-                                "{url}/internal/cluster/shard/{}/membership",
-                                shard.0
-                            )),
-                            cluster_secret,
-                        );
+                        let req = http.get(format!(
+                            "{url}/internal/cluster/shard/{}/membership",
+                            shard.0
+                        ));
                         if let Ok(resp) = req.send().await
                             && let Ok(body) = resp.json::<serde_json::Value>().await
                         {
@@ -376,10 +375,8 @@ pub async fn run_rebalancer_tick(
                     if !target_owners.contains(&old_node)
                         && let Some(url) = peers.url(old_node)
                     {
-                        let req = with_secret(
-                            http.post(format!("{url}/internal/cluster/shard/{}/drop", shard.0)),
-                            cluster_secret,
-                        );
+                        let req =
+                            http.post(format!("{url}/internal/cluster/shard/{}/drop", shard.0));
                         let _ = req.send().await;
                     }
                 }
@@ -395,20 +392,11 @@ pub fn spawn_auto_rebalancer(
     shards: Arc<ShardCluster>,
     peers: PeerDirectory,
     http: reqwest::Client,
-    cluster_secret: Option<String>,
 ) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            run_rebalancer_tick(
-                node_id,
-                &raft,
-                &shards,
-                &peers,
-                &http,
-                cluster_secret.as_deref(),
-            )
-            .await;
+            run_rebalancer_tick(node_id, &raft, &shards, &peers, &http).await;
         }
     });
 }

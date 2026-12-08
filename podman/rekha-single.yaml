@@ -6,6 +6,13 @@
 # With custom image:
 #   podman build -t rekha .
 #   podman kube play podman/rekha-single.yaml --image localhost/rekha
+#
+# The operator UI is served by the node at http://localhost:8000/ui/.
+# The first admin key is written to /data/bootstrap-admin.key. `kube play`
+# names the container <pod>-<container>; find it with `podman ps`, then:
+#   podman exec <container> cat /data/bootstrap-admin.key
+# The server ignores REKHA_API_KEY (it is a client-side CLI credential), so no
+# API key is configured in this manifest.
 
 apiVersion: v1
 kind: Pod
@@ -28,10 +35,10 @@ spec:
           value: /data
         - name: REKHA_PORT
           value: "8000"
-        # Replace this value, or use a Secret. A container bound to 0.0.0.0
-        # does not run in open mode, so requests without a key are rejected.
-        - name: REKHA_API_KEY
-          value: "replace-me-with-32-random-characters"
+        - name: REKHA_LOG
+          value: "info,openraft=warn"
+        - name: REKHA_LOG_FORMAT
+          value: json
       readinessProbe:
         httpGet:
           path: /ready

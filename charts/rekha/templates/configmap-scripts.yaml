@@ -21,38 +21,28 @@ data:
     NAMESPACE="{{ .Release.Namespace }}"
     DOMAIN="svc.cluster.local"
     INTERNAL_PORT="{{ .Values.ports.internal }}"
-    HTTP_PORT="{{ .Values.ports.http }}"
     POD_FQDN="${HOSTNAME}.${HEADLESS_SERVICE}.${NAMESPACE}.${DOMAIN}"
 
     echo "Starting RekhaDB pod $HOSTNAME (node_id=$NODE_ID, ordinal=$ORDINAL)..."
 
-    BOOTSTRAP_ARGS=""
+    TLS_ARGS="--tls-ca /etc/rekha/tls/ca.pem --tls-cert /etc/rekha/tls/cert.pem --tls-key /etc/rekha/tls/key.pem"
 
     if [ "$ORDINAL" -lt "$INITIAL_CLUSTER_SIZE" ]; then
       export REKHA_PEERS="{{ include "rekha.initialPeers" . }}"
+      export REKHA_ADVERTISE_ADDR="${POD_FQDN}"
+      BOOTSTRAP_ARGS=""
       if [ "$ORDINAL" -eq 0 ] && [ ! -f /data/node.id ]; then
         echo "First start of bootstrap node: enabling --bootstrap"
         BOOTSTRAP_ARGS="--bootstrap"
       fi
+      # shellcheck disable=SC2086
+      exec rekha init $BOOTSTRAP_ARGS $TLS_ARGS "$@"
     else
-      # Dynamic scale-out node (ordinal >= initialClusterSize)
+      # Dynamic scale-out node: join the first member. `join` retries while the
+      # seed is starting, and skips the seed once a placement is persisted.
       export REKHA_PEERS=""
-      LEADER_URL="http://${FULLNAME}-0.${HEADLESS_SERVICE}.${NAMESPACE}.${DOMAIN}:${INTERNAL_PORT}"
-      BOOTSTRAP_ARGS="--join ${LEADER_URL}"
-
-      if [ ! -f /data/node.id ]; then
-        echo "New dynamic node detected. Spawning background auto-registration into cluster..."
-        (
-          # Wait for local process to start listening
-          while ! curl -sf "http://127.0.0.1:${HTTP_PORT}/health" >/dev/null 2>&1; do
-            sleep 1
-          done
-          echo "Admitting learner node ${NODE_ID} (${POD_FQDN}:${INTERNAL_PORT}) via ${LEADER_URL}..."
-          rekha --url "${LEADER_URL}" membership add --node-id "${NODE_ID}" --addr "${POD_FQDN}:${INTERNAL_PORT}" || true
-        ) &
-      fi
+      export REKHA_ADVERTISE_ADDR="${POD_FQDN}"
+      LEADER_ADDR="${FULLNAME}-0.${HEADLESS_SERVICE}.${NAMESPACE}.${DOMAIN}:${INTERNAL_PORT}"
+      # shellcheck disable=SC2086
+      exec rekha join --adv-address "${LEADER_ADDR}" $TLS_ARGS "$@"
     fi
-
-    # Execute rekha serve with computed flags and any additional container args
-    # Note: word splitting on BOOTSTRAP_ARGS is intentional when flags are present
-    exec rekha serve $BOOTSTRAP_ARGS "$@"

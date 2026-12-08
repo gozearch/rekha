@@ -320,7 +320,6 @@ async fn shard_leader(nodes: &[Node], shard: rekha_cluster::ShardId) -> Option<u
         // consult, and there should not be one here.
         let Ok(response) = client()
             .get(node.url("/internal/cluster/membership"))
-            .header("x-rekha-cluster-secret", SECRET)
             .send()
             .await
         else {

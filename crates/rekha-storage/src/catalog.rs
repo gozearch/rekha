@@ -62,6 +62,10 @@ pub enum CatalogError {
     /// A tenant, database, or collection with the same identity already exists.
     #[error("already exists")]
     AlreadyExists,
+    /// The collection id was deleted. A committed entry that references it is
+    /// a replay of pre-delete history, not a request to recreate it.
+    #[error("collection was deleted")]
+    Tombstoned,
     /// The caller supplied a malformed identity (empty name, ...).
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
@@ -188,6 +192,24 @@ pub trait Catalog: Send + Sync {
 
     /// Remove a collection and its name entry.
     fn delete_collection(&self, id: &Uuid) -> Result<(), CatalogError>;
+
+    /// Mark a collection deleted and remove its live row and name entry in one
+    /// transaction.
+    ///
+    /// Idempotent. The tombstone is what makes a shard group's replay of an
+    /// older `AddCollection`/`Batch` harmless after the metadata group has
+    /// deleted the collection, and what keeps a deleted collection from
+    /// resurrecting when the collection is later re-created with the same name.
+    fn tombstone_collection(&self, id: &Uuid, deleted_at: u64) -> CatalogResult<()>;
+
+    /// Whether a collection id was deleted.
+    fn is_collection_tombstoned(&self, id: &Uuid) -> CatalogResult<bool>;
+
+    /// Every tombstoned collection id and the log index that deleted it.
+    ///
+    /// Carried in the metadata snapshot so a node joining after compaction can
+    /// still distinguish "deleted" from "not applied yet".
+    fn list_deleted_collections(&self) -> CatalogResult<Vec<(Uuid, u64)>>;
 
     /// Advance the materialized log offset (Chroma's compaction register step).
     /// The stored value is the max of the current value and `seq`, so a

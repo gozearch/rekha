@@ -25,8 +25,6 @@ use rekha_storage::{LocalStorage, RedbCatalog};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-const SECRET: &str = "leadership-test-secret";
-
 struct Node {
     id: u64,
     raft: Arc<openraft::Raft<RaftTypeConfig>>,
@@ -161,12 +159,12 @@ async fn start_cluster(n: usize) -> Vec<Node> {
                     tenant: "default_tenant".into(),
                     database: "default_database".into(),
                     api_key: None,
-                    cluster_secret: Some(SECRET.into()),
                     pepper: Vec::new(),
                     allow_open_mode: true,
                 },
             )
             .with_peer_directory(directory.clone())
+            .with_internal_loopback(true)
             .with_data_via_log(true),
         );
 

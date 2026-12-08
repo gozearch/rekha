@@ -54,8 +54,6 @@ pub struct RaftNetworkImpl {
     addr: Option<String>,
     group: GroupId,
     client: reqwest::Client,
-    /// Shared secret required by the peer's `/internal/*` routes.
-    cluster_secret: Option<String>,
 }
 
 /// The process-wide HTTP client for Raft RPCs.
@@ -89,18 +87,18 @@ fn shared_http_client() -> reqwest::Client {
 }
 
 impl RaftNetworkImpl {
-    fn new(
-        target: u64,
-        addr: Option<String>,
-        group: GroupId,
-        cluster_secret: Option<String>,
-    ) -> Self {
+    /// Attach a preconfigured peer client (mTLS identity and CA).
+    fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    fn new(target: u64, addr: Option<String>, group: GroupId) -> Self {
         Self {
             target,
             addr: addr.map(|a| normalize_peer_url(&a)),
             group,
             client: shared_http_client(),
-            cluster_secret,
         }
     }
 
@@ -120,10 +118,7 @@ impl RaftNetworkImpl {
             })));
         };
         let url = format!("{}/internal/raft/{}/{}", addr, self.group, path);
-        let mut request = self.client.post(&url).json(&req);
-        if let Some(ref secret) = self.cluster_secret {
-            request = request.header("x-rekha-cluster-secret", secret);
-        }
+        let request = self.client.post(&url).json(&req);
         let resp = request
             .send()
             .await
@@ -172,7 +167,7 @@ impl RaftNetworkImpl {
             "{}/internal/raft/{}/snapshot/{}",
             addr, self.group, snapshot_id
         );
-        let mut request = self
+        let request = self
             .client
             .post(&base)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -182,9 +177,6 @@ impl RaftNetworkImpl {
             .header(SNAPSHOT_VOTE_HEADER, vote_json)
             .header(SNAPSHOT_META_HEADER, meta_json)
             .body(chunk);
-        if let Some(ref secret) = self.cluster_secret {
-            request = request.header("x-rekha-cluster-secret", secret);
-        }
 
         let resp = request
             .send()
@@ -403,8 +395,8 @@ pub struct RaftNetworkFactoryImpl {
     peers: crate::identity::PeerDirectory,
     /// Which consensus group this factory's clients speak for.
     group: GroupId,
-    /// Shared secret sent on every `/internal/*` request.
-    cluster_secret: Option<String>,
+    /// Preconfigured HTTP client (mTLS identity and CA).
+    client: reqwest::Client,
 }
 
 impl RaftNetworkFactoryImpl {
@@ -412,8 +404,15 @@ impl RaftNetworkFactoryImpl {
         Self {
             peers,
             group: METADATA_GROUP,
-            cluster_secret: None,
+            client: shared_http_client(),
         }
+    }
+
+    /// Use a caller-supplied client, typically one carrying the node's mTLS
+    /// identity and trusting the cluster CA.
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     /// Speak for `group` instead of the metadata group.
@@ -424,27 +423,14 @@ impl RaftNetworkFactoryImpl {
         self.group = group;
         self
     }
-
-    /// Attach the cluster secret required by peer internal routes.
-    ///
-    /// Without it, every Raft RPC is rejected with 401 as soon as the peers
-    /// configure `REKHA_CLUSTER_SECRET`, so the cluster silently never forms.
-    pub fn with_cluster_secret(mut self, secret: Option<String>) -> Self {
-        self.cluster_secret = secret;
-        self
-    }
 }
 
 impl RaftNetworkFactory<RC> for RaftNetworkFactoryImpl {
     type Network = RaftNetworkImpl;
 
     async fn new_client(&mut self, target: u64, _node: &u64) -> Self::Network {
-        RaftNetworkImpl::new(
-            target,
-            self.peers.url(target),
-            self.group,
-            self.cluster_secret.clone(),
-        )
+        RaftNetworkImpl::new(target, self.peers.url(target), self.group)
+            .with_client(self.client.clone())
     }
 }
 
@@ -725,7 +711,7 @@ mod tests {
             // The group id is part of the path: one process runs one log per group.
             let request_line = format!("POST /internal/raft/0/{path}");
             let opt = || RPCOption::new(Duration::from_secs(1));
-            let mut net = RaftNetworkImpl::new(1, Some(format!("127.0.0.1:{port}")), 0, None);
+            let mut net = RaftNetworkImpl::new(1, Some(format!("127.0.0.1:{port}")), 0);
             // Each call must fail (the probe replies 400); the assertion is on
             // the request target the client sent, not the outcome.
             match label {
@@ -814,7 +800,6 @@ mod tests {
             2,
             Some(format!("127.0.0.1:{}", addr.port())),
             METADATA_GROUP,
-            None,
         );
         let option = RPCOption::new(Duration::from_millis(400));
         let request = VoteRequest::new(Vote::new(1, 2), None);
@@ -856,7 +841,7 @@ mod rpc_failure_tests {
     }
 
     fn network(port: u16) -> RaftNetworkImpl {
-        RaftNetworkImpl::new(2, Some(format!("127.0.0.1:{port}")), METADATA_GROUP, None)
+        RaftNetworkImpl::new(2, Some(format!("127.0.0.1:{port}")), METADATA_GROUP)
     }
 
     fn opts() -> RPCOption {
@@ -872,7 +857,7 @@ mod rpc_failure_tests {
 
     #[tokio::test]
     async fn a_peer_without_a_configured_address_is_unreachable_not_localhost() {
-        let mut raft = RaftNetworkImpl::new(2, None, METADATA_GROUP, None);
+        let mut raft = RaftNetworkImpl::new(2, None, METADATA_GROUP);
         let err = raft.vote(vote_request(), opts()).await.unwrap_err();
         assert!(matches!(err, RPCError::Unreachable(_)), "{err:?}");
         assert!(format!("{err}").contains("no address"), "{err}");

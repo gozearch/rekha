@@ -64,6 +64,7 @@ pub(crate) fn engine_error_status(err: &EngineError) -> StatusCode {
         // 500 made a retriable race look like a crash.
         EngineError::Catalog(rekha_storage::CatalogError::AlreadyExists) => StatusCode::CONFLICT,
         EngineError::Catalog(rekha_storage::CatalogError::NotFound) => StatusCode::NOT_FOUND,
+        EngineError::Catalog(rekha_storage::CatalogError::Tombstoned) => StatusCode::NOT_FOUND,
         EngineError::Catalog(rekha_storage::CatalogError::InvalidArgument(_)) => {
             StatusCode::BAD_REQUEST
         }
@@ -93,6 +94,10 @@ mod tests {
             ),
             (
                 EngineError::Catalog(rekha_storage::CatalogError::NotFound),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                EngineError::Catalog(rekha_storage::CatalogError::Tombstoned),
                 StatusCode::NOT_FOUND,
             ),
             (

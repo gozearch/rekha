@@ -75,6 +75,9 @@ pub trait EngineSnapshotProvider: Send + Sync + 'static {
         shard: Option<ShardId>,
     ) -> Result<(), String>;
 
+    /// Drop every local partition and on-disk stem for a deleted collection.
+    fn drop_collection_all(&self, collection_id: &uuid::Uuid) -> Result<(), String>;
+
     /// Open a recorded collection's data on this node. Idempotent.
     fn materialize_collection(
         &self,
@@ -142,10 +145,15 @@ pub enum GroupRole {
 /// yields the same error on every replica, so they are not evidence that this
 /// node diverged from the log. Infrastructure failures are, and are handled
 /// separately by the callers.
-fn is_application_rejection(e: &rekha_storage::CatalogError) -> bool {
+/// An auth command the leader could have refused, not a divergence.
+fn is_auth_rejection(e: &rekha_auth::AuthError) -> bool {
     matches!(
         e,
-        rekha_storage::CatalogError::NotFound | rekha_storage::CatalogError::InvalidArgument(_)
+        rekha_auth::AuthError::AlreadyExists
+            | rekha_auth::AuthError::UserNotFound
+            | rekha_auth::AuthError::RoleNotFound
+            | rekha_auth::AuthError::KeyNotFound
+            | rekha_auth::AuthError::InvalidArgument(_)
     )
 }
 
@@ -157,6 +165,59 @@ pub struct PreparedTx {
     pub ops: Vec<rekha_core::op::Operation>,
     pub dimension: usize,
     pub prepared_at_index: u64,
+}
+
+/// A committed entry that could not be applied.
+///
+/// This is deliberately structured rather than a single boolean: an operator
+/// needs the group, collection, index and underlying error to decide whether to
+/// restart, rebuild, or roll back a deployment. The old `AtomicBool` stored none
+/// of that, so the only copy of the reason was the process stderr.
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyFailure {
+    pub group: String,
+    pub role: String,
+    pub collection_id: Option<Uuid>,
+    pub index: u64,
+    pub term: u64,
+    pub error: String,
+}
+
+/// The shared apply-failure state for every group in this process.
+///
+/// `failed` is the fast path every request hits. `detail` is written once and
+/// read by `/ready` and the REPL. `parking_lot` is used because the apply task
+/// and the HTTP handlers are on different Tokio workers.
+#[derive(Debug, Default)]
+pub struct ApplyFailureState {
+    failed: std::sync::atomic::AtomicBool,
+    detail: parking_lot::RwLock<Option<ApplyFailure>>,
+}
+
+impl ApplyFailureState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether any group in this process has failed to apply a committed entry.
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The first failure recorded. Kept stable so `/ready` does not flip
+    /// between concurrent failures.
+    pub fn detail(&self) -> Option<ApplyFailure> {
+        self.detail.read().clone()
+    }
+
+    /// Record the first failure and make every request path see it.
+    pub fn record(&self, failure: ApplyFailure) {
+        let mut detail = self.detail.write();
+        if detail.is_none() {
+            *detail = Some(failure);
+        }
+        self.failed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -188,11 +249,21 @@ pub struct ClusterStateMachine {
     #[serde(default)]
     pub shard_owners: std::collections::BTreeMap<u32, Vec<u64>>,
     pub last_applied: Option<LogId<u64>>,
+    /// The entry currently being applied, so a failure can name its index and
+    /// term. Transient; not part of a snapshot.
+    #[serde(skip)]
+    current_entry: Option<LogId<u64>>,
     pub membership: StoredMembership<u64, u64>,
     #[serde(skip)]
     pub engine: Option<Arc<dyn EngineSnapshotProvider>>,
     #[serde(skip)]
     pub catalog: Option<Arc<dyn Catalog>>,
+    /// The auth module. Owns users, keys, roles and permissions in `auth.redb`.
+    ///
+    /// Skipped in the state-machine copy because it is a live handle, not
+    /// state: the snapshot carries an `AuthSnapshot` captured from it.
+    #[serde(skip)]
+    pub auth: Option<Arc<rekha_auth::AuthService>>,
     /// Where the nodes in `nodes` can be reached, for the components that have
     /// to *talk* to them: the Raft network factory and request forwarding.
     ///
@@ -206,7 +277,7 @@ pub struct ClusterStateMachine {
     /// must stop answering: continuing would serve a state that disagrees with
     /// the log it claims to have.
     #[serde(skip)]
-    pub apply_failure: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub apply_failure: Option<Arc<ApplyFailureState>>,
     /// Set once this node has the cluster's bootstrap credentials: the
     /// `BootstrapSuperadmin` entry has applied, or a snapshot carrying users
     /// has been installed.
@@ -285,6 +356,12 @@ impl ClusterStateMachine {
         self.catalog = Some(catalog);
     }
 
+    /// Attach the auth module. Required on the metadata group: without it a
+    /// committed `Auth` entry is dropped and the node serves stale permissions.
+    pub fn set_auth(&mut self, auth: Arc<rekha_auth::AuthService>) {
+        self.auth = Some(auth);
+    }
+
     /// Attach the persisted-snapshot store for this group.
     ///
     /// Required in a cluster: without it `build_snapshot` still produces an
@@ -328,10 +405,10 @@ impl ClusterStateMachine {
         self.addresses = Some(addresses);
     }
 
-    /// Share the flag this state machine raises if a committed entry cannot be
-    /// applied, so the HTTP layer can stop reporting readiness.
-    pub fn set_apply_failure_flag(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
-        self.apply_failure = Some(flag);
+    /// Share the apply-failure state this state machine raises if a committed
+    /// entry cannot be applied, so the HTTP layer can stop answering.
+    pub fn set_apply_failure_state(&mut self, state: Arc<ApplyFailureState>) {
+        self.apply_failure = Some(state);
     }
 
     /// Share the flag that means "the cluster's bootstrap credentials are
@@ -420,62 +497,28 @@ impl ClusterStateMachine {
     pub fn apply_failed(&self) -> bool {
         self.apply_failure
             .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            .is_some_and(|state| state.is_failed())
     }
 
-    fn note_apply_failure(&self) {
-        if let Some(flag) = &self.apply_failure {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    /// Apply a catalog write that a committed entry asked for.
-    ///
-    /// Two kinds of failure reach here and they must not be conflated:
-    ///
-    /// * **The application refused the write** (`NotFound`, `InvalidArgument`).
-    ///   This is deterministic — every replica has the same state and reaches
-    ///   the same verdict — so it is a bad request that got committed, not
-    ///   divergence. It is logged, and the node keeps serving: a replica that
-    ///   agreed with the rest of the cluster is not a replica that lost data.
-    /// * **The store failed** (`Storage`, `Serialization`). This node did not
-    ///   take an entry the log committed, so it has diverged and must stop
-    ///   answering.
-    ///
-    /// The previous version treated only `AlreadyExists` as expected, so a
-    /// `POST /auth/users/{id}/keys` for a user that does not exist made every
-    /// node report `ready:false` until someone restarted the cluster.
-    fn apply_write(&self, what: &str, result: rekha_storage::CatalogResult<()>) {
-        match result {
-            Ok(()) | Err(rekha_storage::CatalogError::AlreadyExists) => {}
-            Err(e) if is_application_rejection(&e) => {
-                // `AlreadyExists` is the expected replay; the other two mean the
-                // request could never have succeeded on any node. The leader
-                // rejects these before proposing, so reaching here means a race
-                // with a concurrent change or a replay of an older entry.
-                tracing::warn!(error = %e, "cluster: {what} was rejected");
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "cluster: {what} did not apply");
-                self.note_apply_failure();
-            }
-        }
-    }
-
-    /// The same, for an entry that removes a row so a replayed removal is not a
-    /// divergence. `InvalidArgument` is included for operations that refuse to
-    /// remove something built in: that verdict is identical on every node.
-    fn apply_removal(&self, what: &str, result: rekha_storage::CatalogResult<()>) {
-        match result {
-            Ok(()) | Err(rekha_storage::CatalogError::NotFound) => {}
-            Err(e) if is_application_rejection(&e) => {
-                tracing::warn!(error = %e, "cluster: {what} was rejected");
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "cluster: {what} did not apply");
-                self.note_apply_failure();
-            }
-        }
+    fn note_apply_failure(&self, error: impl Into<String>, collection_id: Option<Uuid>) {
+        let Some(state) = &self.apply_failure else {
+            return;
+        };
+        let (index, term) = self
+            .current_entry
+            .map(|entry| (entry.index, entry.leader_id.term))
+            .unwrap_or((0, 0));
+        state.record(ApplyFailure {
+            group: self.group_label(),
+            role: match self.role {
+                GroupRole::Metadata => "metadata".to_string(),
+                GroupRole::Shard(shard) => format!("shard:{}", shard.0),
+            },
+            collection_id,
+            index,
+            term,
+            error: error.into(),
+        });
     }
 
     pub fn apply_operation(&mut self, op: &ClusterOperation) {
@@ -492,12 +535,18 @@ impl ClusterStateMachine {
                 // unreachable and its replication never starts.
                 if let Some(addresses) = &self.addresses {
                     addresses.insert(*node_id, addr.clone());
+                    if let Some(dir) = &self.placement_dir {
+                        let _ = addresses.save(dir);
+                    }
                 }
             }
             ClusterOperation::RemoveNode { node_id } => {
                 self.nodes.remove(node_id);
                 if let Some(addresses) = &self.addresses {
                     addresses.remove(*node_id);
+                    if let Some(dir) = &self.placement_dir {
+                        let _ = addresses.save(dir);
+                    }
                 }
             }
             ClusterOperation::SetShardOwners { shard, owners } => {
@@ -540,6 +589,20 @@ impl ClusterStateMachine {
                 }
             }
             ClusterOperation::AddCollection { config, shard } => {
+                // A shard group can replay an `AddCollection` that the metadata
+                // group has since deleted. The tombstone is the authority: do
+                // not recreate the row, and do not try to materialize it.
+                if let Some(catalog) = &self.catalog
+                    && catalog
+                        .is_collection_tombstoned(&config.id)
+                        .unwrap_or(false)
+                {
+                    tracing::debug!(
+                        collection_id = %config.id,
+                        "cluster: skipping AddCollection for a deleted collection"
+                    );
+                    return;
+                }
                 if let Some(shard) = shard {
                     self.placements.insert(config.id, *shard);
                 }
@@ -548,6 +611,21 @@ impl ClusterStateMachine {
                     // to answer for a collection this node does not hold, and a
                     // 404 there would be a lie.
                     if let Err(e) = engine.record_collection(config, *shard) {
+                        // A concurrent delete could have landed between the
+                        // check above and this write. The tombstone is still the
+                        // authority: skip instead of materializing a collection
+                        // that no longer exists.
+                        if let Some(catalog) = &self.catalog
+                            && catalog
+                                .is_collection_tombstoned(&config.id)
+                                .unwrap_or(false)
+                        {
+                            tracing::debug!(
+                                collection_id = %config.id,
+                                "cluster: skipping AddCollection for a collection deleted during apply"
+                            );
+                            return;
+                        }
                         // Not escalated to `apply_failure`: the engine returns a
                         // string, so an application-level refusal cannot be told
                         // apart from a store error here. A missing row is loud
@@ -587,7 +665,10 @@ impl ClusterStateMachine {
                             error = %e,
                             "cluster: failed to materialize replicated collection"
                         );
-                        self.note_apply_failure();
+                        self.note_apply_failure(
+                            format!("failed to materialize collection: {e}"),
+                            Some(config.id),
+                        );
                     }
                 }
             }
@@ -600,7 +681,10 @@ impl ClusterStateMachine {
                     "cluster: a Batch operation reached apply_operation without a log index; \
                      refusing to apply it blind"
                 );
-                self.note_apply_failure();
+                self.note_apply_failure(
+                    "a Batch operation reached apply_operation without a log index",
+                    None,
+                );
             }
             ClusterOperation::CommitTx { tx_id, .. } => {
                 self.committed_txs.insert(*tx_id);
@@ -621,7 +705,10 @@ impl ClusterStateMachine {
                     "cluster: a 2PC batch operation reached apply_operation without a log index; \
                      refusing to apply it blind"
                 );
-                self.note_apply_failure();
+                self.note_apply_failure(
+                    "a 2PC batch operation reached apply_operation without a log index",
+                    None,
+                );
             }
             ClusterOperation::CreateTenant { name } => {
                 if let Some(catalog) = &self.catalog
@@ -633,7 +720,7 @@ impl ClusterStateMachine {
                     // from it would report a namespace that half the cluster
                     // cannot see.
                     tracing::error!(tenant = %name, error = %e, "cluster: failed to create tenant");
-                    self.note_apply_failure();
+                    self.note_apply_failure(format!("failed to create tenant `{name}`: {e}"), None);
                 }
             }
             ClusterOperation::CreateDatabase { tenant, name } => {
@@ -642,131 +729,67 @@ impl ClusterStateMachine {
                     && !matches!(e, rekha_storage::CatalogError::AlreadyExists)
                 {
                     tracing::error!(tenant = %tenant, database = %name, error = %e, "cluster: failed to create database");
-                    self.note_apply_failure();
+                    self.note_apply_failure(
+                        format!("failed to create database `{tenant}/{name}`: {e}"),
+                        None,
+                    );
                 }
             }
             ClusterOperation::RemoveCollection { collection_id } => {
                 self.placements.remove(collection_id);
-                let shard_id = match self.role {
-                    GroupRole::Shard(s) => Some(s),
-                    GroupRole::Metadata => None,
-                };
-                if let Some(engine) = &self.engine
-                    && let Err(e) = engine.drop_collection(collection_id, shard_id)
+                // Write the tombstone before dropping the partitions. Every
+                // replica shares this catalog, so this is the durable marker
+                // that makes a shard group's replay of the collection's old
+                // `AddCollection` and `Batch` entries a no-op.
+                let deleted_at = self.current_entry.map(|entry| entry.index).unwrap_or(0);
+                if let Some(catalog) = &self.catalog
+                    && let Err(e) = catalog.tombstone_collection(collection_id, deleted_at)
                 {
-                    tracing::warn!(collection_id = %collection_id, error = %e, "cluster: failed to drop replicated collection");
-                }
-            }
-            ClusterOperation::CreateUser {
-                user,
-                key_hash,
-                key_label,
-            } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write("create user", catalog.create_user(user));
-                    self.apply_write(
-                        "create api key",
-                        catalog.create_api_key(&user.id, key_hash, key_label),
+                    tracing::error!(
+                        collection_id = %collection_id,
+                        error = %e,
+                        "cluster: failed to tombstone collection"
+                    );
+                    self.note_apply_failure(
+                        format!("failed to tombstone collection: {e}"),
+                        Some(*collection_id),
                     );
                 }
-            }
-            ClusterOperation::BootstrapSuperadmin {
-                user,
-                key_hash,
-                key_label,
-                role_id,
-            } => {
-                // One entry, not three. Creating the user and then granting the
-                // role in separate entries leaves a window in which an
-                // authenticated user holds no permissions, and every request in
-                // that window is a 403 — measured, not hypothetical.
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write("create bootstrap user", catalog.create_user(user));
-                    self.apply_write(
-                        "create bootstrap key",
-                        catalog.create_api_key(&user.id, key_hash, key_label),
-                    );
-                    self.apply_write(
-                        "grant bootstrap role",
-                        catalog.assign_role(&user.id, role_id, &user.id),
+                if let Some(engine) = &self.engine
+                    && let Err(e) = engine.drop_collection_all(collection_id)
+                {
+                    tracing::warn!(
+                        collection_id = %collection_id,
+                        error = %e,
+                        "cluster: failed to drop replicated collection"
                     );
                 }
-                self.mark_bootstrap_ready();
-            }
-            ClusterOperation::DeleteUser { user_id } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_removal("delete user", catalog.delete_user(user_id));
+                if let Some(shards) = &self.shards {
+                    shards.forget_collection(*collection_id);
                 }
             }
-            ClusterOperation::SetUserEnabled { user_id, enabled } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write(
-                        "set user enabled",
-                        catalog.set_user_enabled(user_id, *enabled),
-                    );
-                }
-            }
-            ClusterOperation::CreateApiKey {
-                user_id,
-                key_hash,
-                label,
-            } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write(
-                        "create api key",
-                        catalog.create_api_key(user_id, key_hash, label),
-                    );
-                }
-            }
-            ClusterOperation::DeleteApiKey { user_id, key_hash } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_removal("delete api key", catalog.delete_api_key(user_id, key_hash));
-                }
-            }
-            ClusterOperation::CreateRole { role } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write("create role", catalog.create_role(role));
-                }
-            }
-            ClusterOperation::DeleteRole { role_id } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_removal("delete role", catalog.delete_role(role_id));
-                }
-            }
-            ClusterOperation::AddPermission {
-                role_id,
-                permission,
-            } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write(
-                        "add permission",
-                        catalog.add_permission(role_id, permission),
-                    );
-                }
-            }
-            ClusterOperation::RemovePermission { role_id, perm_id } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_removal(
-                        "remove permission",
-                        catalog.remove_permission(role_id, perm_id),
-                    );
-                }
-            }
-            ClusterOperation::AssignRole {
-                user_id,
-                role_id,
-                assigned_by,
-            } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_write(
-                        "assign role",
-                        catalog.assign_role(user_id, role_id, assigned_by),
-                    );
-                }
-            }
-            ClusterOperation::UnassignRole { user_id, role_id } => {
-                if let Some(ref catalog) = self.catalog {
-                    self.apply_removal("unassign role", catalog.unassign_role(user_id, role_id));
+            ClusterOperation::Auth(command) => {
+                let Some(auth) = &self.auth else {
+                    tracing::error!("cluster: auth entry applied without an auth store");
+                    self.note_apply_failure("auth entry applied without an auth store", None);
+                    return;
+                };
+                match auth.apply(command) {
+                    Ok(()) => {
+                        if matches!(command, rekha_auth::AuthCommand::BootstrapAdmin { .. }) {
+                            self.mark_bootstrap_ready();
+                        }
+                    }
+                    // Application-level rejections (an already-existing row, a
+                    // key that was already revoked) are the leader's call to
+                    // make, not divergence. A store error is divergence.
+                    Err(e) if is_auth_rejection(&e) => {
+                        tracing::warn!(error = %e, "cluster: auth command was rejected");
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "cluster: auth command did not apply");
+                        self.note_apply_failure(format!("auth command did not apply: {e}"), None);
+                    }
                 }
             }
         }
@@ -797,6 +820,9 @@ struct SnapshotPayload {
     machine: ClusterStateMachine,
     #[serde(default)]
     registry: Option<crate::registry::RegistrySnapshot>,
+    /// Users, keys, roles and permissions. Metadata group only.
+    #[serde(default)]
+    auth: Option<rekha_auth::AuthSnapshot>,
 }
 
 /// A snapshot's meta and its bytes, as produced by the builder.
@@ -862,9 +888,24 @@ fn assemble_archive(sm: &ClusterStateMachine) -> Result<BuiltSnapshot, StorageEr
         _ => None,
     };
 
+    // Auth state is owned by its own store. Only the metadata group carries it
+    // for the same reason as the registry: a shard node needs vectors, not
+    // users.
+    let auth = match (sm.role, sm.auth.as_ref()) {
+        (GroupRole::Metadata, Some(auth)) => {
+            Some(auth.snapshot().map_err(|e| StorageError::IO {
+                source: openraft::StorageIOError::read(&std::io::Error::other(format!(
+                    "cannot capture auth state for a snapshot: {e}"
+                ))),
+            })?)
+        }
+        _ => None,
+    };
+
     let state = bincode::serialize(&SnapshotPayload {
         machine: sm.clone(),
         registry,
+        auth,
     })
     .map_err(|e| StorageError::IO {
         source: openraft::StorageIOError::read(&std::io::Error::other(format!(
@@ -940,6 +981,16 @@ impl RaftSnapshotBuilder<RaftTypeConfig> for ClusterSnapshotBuilder {
     }
 }
 
+fn apply_failure_error(log_id: LogId<u64>) -> StorageError<u64> {
+    StorageError::IO {
+        source: openraft::StorageIOError::write(&std::io::Error::other(format!(
+            "a committed entry at index {} (term {}) could not be applied; \
+             this state machine stopped to avoid serving divergent data",
+            log_id.index, log_id.leader_id.term
+        ))),
+    }
+}
+
 impl RaftStateMachine<RaftTypeConfig> for ClusterStateMachine {
     type SnapshotBuilder = ClusterSnapshotBuilder;
 
@@ -956,7 +1007,7 @@ impl RaftStateMachine<RaftTypeConfig> for ClusterStateMachine {
     {
         let mut responses = Vec::new();
         for entry in entries {
-            self.last_applied = Some(entry.log_id);
+            self.current_entry = Some(entry.log_id);
 
             match &entry.payload {
                 EntryPayload::Normal(ClusterOperation::Batch {
@@ -1015,10 +1066,10 @@ impl RaftStateMachine<RaftTypeConfig> for ClusterStateMachine {
                                 collection_id = %collection_id,
                                 index,
                                 error = %e,
-                                "cluster: FAILED to apply committed batch; marking this node not-ready"
+                                "cluster: FAILED to apply committed batch; stopping this node"
                             );
-                            self.note_apply_failure();
-                            BatchResponse::failed(index, e)
+                            self.note_apply_failure(e.clone(), Some(*collection_id));
+                            return Err(apply_failure_error(entry.log_id));
                         }
                     };
                     responses.push(serde_json::to_string(&response).unwrap_or_else(|e| {
@@ -1100,10 +1151,10 @@ impl RaftStateMachine<RaftTypeConfig> for ClusterStateMachine {
                                     tx_id = %tx_id,
                                     index,
                                     error = %e,
-                                    "cluster: FAILED to apply committed 2PC batch; marking this node not-ready"
+                                    "cluster: FAILED to apply committed 2PC batch; stopping this node"
                                 );
-                                self.note_apply_failure();
-                                BatchResponse::failed(index, e)
+                                self.note_apply_failure(e.clone(), Some(tx.collection_id));
+                                return Err(apply_failure_error(entry.log_id));
                             }
                         };
                         responses.push(serde_json::to_string(&response).unwrap_or_else(|e| {
@@ -1145,6 +1196,19 @@ impl RaftStateMachine<RaftTypeConfig> for ClusterStateMachine {
                     responses.push("blank".to_string());
                 }
             }
+
+            // `apply_operation` records failures without returning a Result
+            // (it is called from several places). If it raised one, the node
+            // must stop before claiming this index was applied.
+            if self
+                .apply_failure
+                .as_ref()
+                .is_some_and(|state| state.is_failed())
+            {
+                return Err(apply_failure_error(entry.log_id));
+            }
+            self.last_applied = Some(entry.log_id);
+            self.current_entry = None;
         }
         Ok(responses)
     }
@@ -1254,6 +1318,20 @@ impl RaftStateMachine<RaftTypeConfig> for ClusterStateMachine {
             // A snapshot may supersede the bootstrap entry, so the flag cannot
             // come from replay alone. The restored registry is the evidence.
             if !registry.users.is_empty() {
+                self.mark_bootstrap_ready();
+            }
+        }
+
+        // Auth state is a separate store. Restore it before the machine state
+        // is installed, so a node that joins from a snapshot can authenticate
+        // the first request it receives.
+        if let (Some(snapshot), Some(auth)) = (&restored.auth, self.auth.as_ref()) {
+            auth.restore(snapshot).map_err(|e| StorageError::IO {
+                source: openraft::StorageIOError::write(&std::io::Error::other(format!(
+                    "installing a snapshot could not rebuild auth state: {e}"
+                ))),
+            })?;
+            if !snapshot.users.is_empty() {
                 self.mark_bootstrap_ready();
             }
         }
@@ -1411,38 +1489,34 @@ mod tests {
     /// not-ready until restart.
     #[tokio::test]
     async fn a_rejected_rbac_write_does_not_take_the_node_out_of_service() {
-        use rekha_storage::RedbCatalog;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let catalog =
-            Arc::new(RedbCatalog::open(dir.path().join("catalog.redb")).expect("catalog"));
-
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut sm = ClusterStateMachine::for_metadata(1);
-        sm.set_catalog(catalog);
-        sm.set_apply_failure_flag(flag);
+        let auth = Arc::new(rekha_auth::AuthService::in_memory(Vec::new()));
+        sm.set_auth(auth);
+        sm.set_apply_failure_state(Arc::new(ApplyFailureState::new()));
 
-        // A key for a user that does not exist.
-        sm.apply_operation(&ClusterOperation::CreateApiKey {
-            user_id: "nobody".into(),
-            key_hash: [7u8; 32],
-            label: "test".into(),
-        });
+        // A key that does not exist.
+        sm.apply_operation(&ClusterOperation::Auth(
+            rekha_auth::AuthCommand::DeleteKey {
+                key_id: "nobody".into(),
+            },
+        ));
         assert!(
             !sm.apply_failed(),
             "a user-input rejection must not mark the node not-ready"
         );
 
         // A permission on a role that does not exist.
-        sm.apply_operation(&ClusterOperation::AddPermission {
-            role_id: "no-such-role".into(),
-            permission: rekha_core::auth::Permission {
-                id: "p1".into(),
-                action: "collection.read".into(),
-                tenant: None,
-                database: None,
+        sm.apply_operation(&ClusterOperation::Auth(
+            rekha_auth::AuthCommand::AddPermission {
+                role_id: "no-such-role".into(),
+                permission: rekha_core::auth::Permission {
+                    id: "p1".into(),
+                    action: "collection.read".into(),
+                    tenant: None,
+                    database: None,
+                },
             },
-        });
+        ));
         assert!(
             !sm.apply_failed(),
             "a role-input rejection must not mark the node not-ready"
@@ -1463,7 +1537,7 @@ mod tests {
 
         let mut sm = ClusterStateMachine::for_shard(1, ShardId(0));
         sm.set_engine(provider.clone());
-        sm.set_apply_failure_flag(Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        sm.set_apply_failure_state(Arc::new(ApplyFailureState::new()));
 
         let mut config = rekha_core::config::CollectionConfig::new(
             "broken".into(),
@@ -1617,6 +1691,9 @@ mod tests {
             _collection_id: &uuid::Uuid,
             _shard: Option<ShardId>,
         ) -> Result<(), String> {
+            Ok(())
+        }
+        fn drop_collection_all(&self, _collection_id: &uuid::Uuid) -> Result<(), String> {
             Ok(())
         }
         fn reserve_tx_ids(
@@ -1912,11 +1989,11 @@ mod tests {
     async fn a_failed_apply_marks_the_node_not_ready() {
         let provider = Arc::new(RecordingProvider::default());
         provider.fail_apply();
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failures = Arc::new(ApplyFailureState::new());
 
         let mut sm = ClusterStateMachine::new();
         sm.set_engine(provider.clone());
-        sm.set_apply_failure_flag(flag.clone());
+        sm.set_apply_failure_state(failures.clone());
 
         let entry = Entry {
             log_id: make_log_id(2),
@@ -1926,14 +2003,19 @@ mod tests {
                 dimension: 4,
             }),
         };
-        // apply() itself must not return Err: openraft treats that as fatal for
-        // the whole store, which would take every collection down.
-        sm.apply(vec![entry]).await.unwrap();
+        // apply() must fail the group: continuing would apply later entries
+        // while the failed one is missing, and openraft would record it as
+        // applied.
+        assert!(sm.apply(vec![entry]).await.is_err());
 
         assert!(sm.apply_failed());
+        assert_eq!(
+            sm.last_applied, None,
+            "a failed entry must not be reported as applied"
+        );
         assert!(
-            flag.load(std::sync::atomic::Ordering::SeqCst),
-            "the shared readiness flag must be raised"
+            failures.is_failed(),
+            "the shared apply-failure state must be raised"
         );
     }
 
@@ -2198,6 +2280,17 @@ mod catalog_apply_tests {
                 .remove(&(*collection_id, shard));
             Ok(())
         }
+        fn drop_collection_all(&self, collection_id: &uuid::Uuid) -> Result<(), String> {
+            self.materialized
+                .lock()
+                .unwrap()
+                .retain(|(id, _)| id != collection_id);
+            self.applied
+                .lock()
+                .unwrap()
+                .retain(|(id, _), _| id != collection_id);
+            Ok(())
+        }
         fn apply_batch(
             &self,
             collection_id: &uuid::Uuid,
@@ -2280,10 +2373,13 @@ mod catalog_apply_tests {
     }
 
     #[tokio::test]
-    async fn every_rbac_operation_applies_through_the_catalog() {
+    async fn every_rbac_operation_applies_through_the_auth_store() {
+        use rekha_auth::{AuthCommand, KeyMeta};
+
         let h = harness(GroupRole::Metadata);
         let mut sm = h.sm;
-        let catalog = sm.catalog.clone().unwrap();
+        let auth = Arc::new(rekha_auth::AuthService::in_memory(Vec::new()));
+        sm.set_auth(auth.clone());
         let user = UserRecord {
             id: "u1".into(),
             name: "alice".into(),
@@ -2302,50 +2398,69 @@ mod catalog_apply_tests {
             tenant: None,
             database: None,
         };
+        let key = KeyMeta {
+            id: "k1".into(),
+            name: "default".into(),
+            key_hash: [1u8; 32],
+            created_at_ms: 0,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            last_used_ms: None,
+        };
+        let second = KeyMeta {
+            id: "k2".into(),
+            name: "second".into(),
+            key_hash: [2u8; 32],
+            created_at_ms: 0,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            last_used_ms: None,
+        };
 
         for (i, op) in [
-            ClusterOperation::CreateUser {
+            ClusterOperation::Auth(AuthCommand::CreateUserWithKey {
                 user: user.clone(),
-                key_hash: [1u8; 32],
-                key_label: "default".into(),
-            },
-            ClusterOperation::SetUserEnabled {
+                key,
+            }),
+            ClusterOperation::Auth(AuthCommand::SetUserEnabled {
                 user_id: user.id.clone(),
                 enabled: false,
-            },
-            ClusterOperation::CreateApiKey {
+            }),
+            ClusterOperation::Auth(AuthCommand::CreateKey {
                 user_id: user.id.clone(),
-                key_hash: [2u8; 32],
-                label: "second".into(),
-            },
-            ClusterOperation::DeleteApiKey {
+                key: second.clone(),
+            }),
+            ClusterOperation::Auth(AuthCommand::DeleteKeyByHash {
                 user_id: user.id.clone(),
-                key_hash: [2u8; 32],
-            },
-            ClusterOperation::CreateRole { role: role.clone() },
-            ClusterOperation::AddPermission {
+                key_hash: second.key_hash,
+            }),
+            ClusterOperation::Auth(AuthCommand::CreateRole { role: role.clone() }),
+            ClusterOperation::Auth(AuthCommand::AddPermission {
                 role_id: role.id.clone(),
                 permission: perm.clone(),
-            },
-            ClusterOperation::AssignRole {
+            }),
+            ClusterOperation::Auth(AuthCommand::AssignRole {
+                assignment: rekha_core::auth::RoleAssignment {
+                    user_id: user.id.clone(),
+                    role_id: role.id.clone(),
+                    assigned_at_ms: 0,
+                    assigned_by: "admin".into(),
+                },
+            }),
+            ClusterOperation::Auth(AuthCommand::UnassignRole {
                 user_id: user.id.clone(),
                 role_id: role.id.clone(),
-                assigned_by: "admin".into(),
-            },
-            ClusterOperation::UnassignRole {
+            }),
+            ClusterOperation::Auth(AuthCommand::RemovePermission {
+                role_id: role.id.clone(),
+                permission_id: perm.id.clone(),
+            }),
+            ClusterOperation::Auth(AuthCommand::DeleteRole {
+                role_id: role.id.clone(),
+            }),
+            ClusterOperation::Auth(AuthCommand::DeleteUser {
                 user_id: user.id.clone(),
-                role_id: role.id.clone(),
-            },
-            ClusterOperation::RemovePermission {
-                role_id: role.id.clone(),
-                perm_id: perm.id.clone(),
-            },
-            ClusterOperation::DeleteRole {
-                role_id: role.id.clone(),
-            },
-            ClusterOperation::DeleteUser {
-                user_id: user.id.clone(),
-            },
+            }),
         ]
         .into_iter()
         .enumerate()
@@ -2359,58 +2474,60 @@ mod catalog_apply_tests {
             );
         }
 
-        assert!(catalog.get_user(&user.id).unwrap().is_none());
-        assert!(catalog.get_role(&role.id).unwrap().is_none());
+        assert!(auth.store().get_user(&user.id).unwrap().is_none());
+        assert!(auth.store().get_role(&role.id).unwrap().is_none());
         assert_eq!(sm.last_applied, Some(log_id(11)));
     }
 
     #[tokio::test]
     async fn the_bootstrap_superadmin_is_one_entry_with_a_role() {
+        use rekha_auth::{AuthCommand, KeyMeta};
+
         let h = harness(GroupRole::Metadata);
         let mut sm = h.sm;
-        let catalog = sm.catalog.clone().unwrap();
+        let auth = Arc::new(rekha_auth::AuthService::in_memory(Vec::new()));
+        sm.set_auth(auth.clone());
+        auth.ensure_builtin_roles().unwrap();
         let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         sm.set_bootstrap_ready_flag(ready.clone());
-        let role = catalog.get_role_by_name("superadmin").unwrap().unwrap();
+        let role = auth.get_role_by_name("superadmin").unwrap().unwrap();
         let user = UserRecord {
             id: "admin".into(),
             name: "admin".into(),
             enabled: true,
             created_at_ms: 0,
         };
+        let key = KeyMeta {
+            id: "k1".into(),
+            name: "bootstrap".into(),
+            key_hash: [9u8; 32],
+            created_at_ms: 0,
+            expires_at_ms: None,
+            revoked_at_ms: None,
+            last_used_ms: None,
+        };
+        let command = AuthCommand::BootstrapAdmin {
+            user: user.clone(),
+            key,
+            role_id: role.id.clone(),
+        };
 
-        sm.apply(vec![entry(
-            1,
-            ClusterOperation::BootstrapSuperadmin {
-                user: user.clone(),
-                key_hash: [9u8; 32],
-                key_label: "bootstrap".into(),
-                role_id: role.id.clone(),
-            },
-        )])
-        .await
-        .unwrap();
+        sm.apply(vec![entry(1, ClusterOperation::Auth(command.clone()))])
+            .await
+            .unwrap();
 
-        assert!(catalog.get_user(&user.id).unwrap().is_some());
+        assert!(auth.store().get_user(&user.id).unwrap().is_some());
         assert!(
-            !catalog.get_user_roles(&user.id).unwrap().is_empty(),
+            !auth.store().get_user_roles(&user.id).unwrap().is_empty(),
             "the role must be granted in the same entry"
         );
         assert!(ready.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!sm.apply_failed());
 
         // Replaying the entry is the expected case after a restart.
-        sm.apply(vec![entry(
-            2,
-            ClusterOperation::BootstrapSuperadmin {
-                user,
-                key_hash: [9u8; 32],
-                key_label: "bootstrap".into(),
-                role_id: role.id,
-            },
-        )])
-        .await
-        .unwrap();
+        sm.apply(vec![entry(2, ClusterOperation::Auth(command))])
+            .await
+            .unwrap();
         assert!(!sm.apply_failed(), "a replay is not divergence");
     }
 
@@ -2517,8 +2634,8 @@ mod catalog_apply_tests {
         let h = harness(GroupRole::Shard(ShardId(0)));
         let mut sm = h.sm;
         let provider = h.provider;
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        sm.set_apply_failure_flag(flag.clone());
+        let failures = Arc::new(ApplyFailureState::new());
+        sm.set_apply_failure_state(failures.clone());
         let cid = Uuid::new_v4();
         sm.apply(vec![entry(
             1,
@@ -2542,12 +2659,48 @@ mod catalog_apply_tests {
         .await
         .unwrap();
         provider.fail_apply();
-        sm.apply(vec![entry(3, ClusterOperation::CommitBatch { tx_id: tx })])
-            .await
-            .unwrap();
         assert!(
-            flag.load(std::sync::atomic::Ordering::SeqCst),
+            sm.apply(vec![entry(3, ClusterOperation::CommitBatch { tx_id: tx })])
+                .await
+                .is_err()
+        );
+        assert!(
+            failures.is_failed(),
             "a committed entry that cannot apply must stop readiness"
+        );
+        assert_eq!(
+            sm.last_applied,
+            Some(log_id(2)),
+            "the failed commit must not advance the applied index"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tombstoned_collection_is_not_resurrected_by_an_add_collection_replay() {
+        let h = harness(GroupRole::Shard(ShardId(0)));
+        let mut sm = h.sm;
+        let catalog = sm.catalog.clone().unwrap();
+        let cid = Uuid::new_v4();
+        let config = collection(cid, "reused");
+        catalog
+            .create_collection(&config, Some(ShardId(0)))
+            .unwrap();
+        catalog.tombstone_collection(&cid, 10).unwrap();
+
+        sm.apply(vec![entry(
+            11,
+            ClusterOperation::AddCollection {
+                config,
+                shard: Some(ShardId(0)),
+            },
+        )])
+        .await
+        .unwrap();
+
+        assert!(!sm.apply_failed());
+        assert!(
+            catalog.get_collection_by_id(&cid).unwrap().is_none(),
+            "a replayed AddCollection must not recreate a tombstoned id"
         );
     }
 

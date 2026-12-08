@@ -40,6 +40,33 @@ jobs:
           cargo install cargo-machete --version 0.9.2 --locked
           ./scripts/dead-deps.sh
 
+  ui:
+    name: UI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      # No npm install: the UI has no runtime or build dependencies. The test
+      # runner is Node's built-in `node:test`, and the syntax check covers the
+      # browser-only modules that the pure tests do not import.
+      - name: Syntax check
+        run: |
+          cd crates/rekha-api/ui
+          for f in $(find . -name '*.js' -not -path './tests/*'); do node --check "$f"; done
+      - name: Unit tests
+        run: node --test crates/rekha-api/ui/tests/*.test.js
+      # Server data is rendered through text nodes. A future change that
+      # reaches for an HTML sink should fail here before it reaches a browser.
+      - name: No HTML sinks
+        run: |
+          if grep -RInE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write' \
+              crates/rekha-api/ui --include='*.js' --include='*.html'; then
+            echo "use DOM nodes/textContent instead of an HTML sink" >&2
+            exit 1
+          fi
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -106,8 +133,10 @@ jobs:
 
       - name: Start Rekha
         run: |
-          REKHA_API_KEY="$REKHA_KEY" ./target/debug/rekha serve \
-            --data-dir /tmp/rekha-conf --host 127.0.0.1 --port 8123 \
+          printf '%s' "$REKHA_KEY" > /tmp/rekha-admin.key
+          ./target/debug/rekha init \
+            --data-dir /tmp/rekha-conf --port 8123 \
+            --admin-key-file /tmp/rekha-admin.key --bootstrap-key-ttl 0 \
             > /tmp/rekha-server.log 2>&1 &
           echo $! > /tmp/rekha.pid
           for i in $(seq 1 60); do
@@ -179,58 +208,81 @@ jobs:
     runs-on: ubuntu-latest
     env:
       REKHA_API_KEY: smoke-key-0123456789abcdef0123456789
-      REKHA_CLUSTER_SECRET: smoke-cluster-secret-0123456789abcdef
     steps:
       - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       # This is the quickstart the README promises. Building it here is what
       # keeps the compose file from drifting away from the binary again.
+      - name: Build the binary and generate cluster certificates
+        run: |
+          set -euo pipefail
+          cargo build --bin rekha
+          mkdir -p certs
+          ./target/debug/rekha ca init --out certs
+          for n in 1 2 3; do
+            ./target/debug/rekha cert issue \
+              --ca certs/ca.pem --ca-key certs/ca-key.pem \
+              --addr "node$n:9000" --node-id "$n" --out "certs/node$n"
+          done
+          # The containers run as UID 10001; the private keys are written 0600.
+          chmod -R a+rX certs
       - name: Start the documented 3-node cluster
         run: docker compose -f docker-compose.cluster.yml up -d --build
       - name: Wait for readiness
         run: |
           set -euo pipefail
-          for port in 8001 8002 8003; do
+          for n in 1 2 3; do
+            port=$((8000 + n))
             for i in $(seq 1 60); do
-              if curl -sf -H "x-chroma-token: $REKHA_API_KEY" \
-                  "http://127.0.0.1:$port/ready" > /dev/null; then
-                echo "node on $port ready"
+              if curl -sf --cacert certs/ca.pem \
+                  --resolve "node$n:$port:127.0.0.1" \
+                  "https://node$n:$port/ready" > /dev/null; then
+                echo "node $n ready"
                 break
               fi
               if [ "$i" -eq 60 ]; then
-                echo "node on $port did not become ready"
+                echo "node $n did not become ready"
                 docker compose -f docker-compose.cluster.yml logs
                 exit 1
               fi
               sleep 2
             done
           done
+      - name: Fetch the bootstrap admin key
+        run: |
+          set -euo pipefail
+          key=$(docker compose -f docker-compose.cluster.yml exec -T node1 cat /data/bootstrap-admin.key)
+          test -n "$key"
+          echo "REKHA_KEY=$key" >> "$GITHUB_ENV"
       - name: Write through one node and read through another
         run: |
           set -euo pipefail
-          auth=(-H "x-chroma-token: $REKHA_API_KEY" -H "content-type: application/json")
+          auth=(-H "x-chroma-token: $REKHA_KEY" -H "content-type: application/json")
+          node1=(--cacert certs/ca.pem --resolve node1:8001:127.0.0.1)
+          node2=(--cacert certs/ca.pem --resolve node2:8002:127.0.0.1)
           # `--retry-all-errors` covers the 503 a group returns while its shard
           # leaders are still being elected; the API documents that retry.
-          id=$(curl -sf --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" \
-            -X POST http://127.0.0.1:8001/api/v2/collections \
+          id=$(curl -sf "${node1[@]}" --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" \
+            -X POST https://node1:8001/api/v2/collections \
             -d '{"name":"smoke","dimension":4}' \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-          curl -sf --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" -X POST \
-            "http://127.0.0.1:8001/api/v2/collections/$id/add" \
+          curl -sf "${node1[@]}" --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" -X POST \
+            "https://node1:8001/api/v2/collections/$id/add" \
             -d '{"ids":["a","b"],"embeddings":[[1,2,3,4],[4,3,2,1]]}'
-          count=$(curl -sf --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" -X POST \
-            "http://127.0.0.1:8002/api/v2/collections/$id/count")
+          count=$(curl -sf "${node2[@]}" --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" -X POST \
+            "https://node2:8002/api/v2/collections/$id/count")
           echo "count on node 2: $count"
           test "$count" = '{"count":2}'
       - name: Lose a node and keep serving
         run: |
           set -euo pipefail
-          auth=(-H "x-chroma-token: $REKHA_API_KEY" -H "content-type: application/json")
+          auth=(-H "x-chroma-token: $REKHA_KEY" -H "content-type: application/json")
+          node2=(--cacert certs/ca.pem --resolve node2:8002:127.0.0.1)
           # `stop`, not `kill`: the restart policy would bring a killed
           # container straight back, and this check is about the survivors.
           docker compose -f docker-compose.cluster.yml stop node1
           for i in $(seq 1 60); do
-            if curl -sf -H "x-chroma-token: $REKHA_API_KEY" \
-                http://127.0.0.1:8002/ready > /dev/null; then
+            if curl -sf "${node2[@]}" https://node2:8002/ready > /dev/null; then
               break
             fi
             if [ "$i" -eq 60 ]; then
@@ -240,19 +292,21 @@ jobs:
             fi
             sleep 1
           done
-          id=$(curl -sf --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" \
-            -X POST http://127.0.0.1:8002/api/v2/collections \
+          id=$(curl -sf "${node2[@]}" --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" \
+            -X POST https://node2:8002/api/v2/collections \
             -d '{"name":"after-failover","dimension":4}' \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
-          curl -sf --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" -X POST \
-            "http://127.0.0.1:8002/api/v2/collections/$id/add" \
+          curl -sf "${node2[@]}" --retry 60 --retry-delay 1 --retry-all-errors "${auth[@]}" -X POST \
+            "https://node2:8002/api/v2/collections/$id/add" \
             -d '{"ids":["c"],"embeddings":[[0,0,0,0]]}'
       - name: Logs
         if: always()
         run: docker compose -f docker-compose.cluster.yml logs
       - name: Stop
         if: always()
-        run: docker compose -f docker-compose.cluster.yml down -v
+        run: |
+          docker compose -f docker-compose.cluster.yml down -v
+          rm -rf certs
 
   msrv:
     name: MSRV (1.90)

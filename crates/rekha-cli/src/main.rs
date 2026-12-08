@@ -1,10 +1,45 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 mod repl;
+mod telemetry;
+mod tls;
 
 use clap::{Parser, Subcommand};
+use openraft::storage::RaftLogStorage;
 use reqwest::Client;
 use serde_json::Value;
+
+#[derive(Subcommand)]
+enum CaAction {
+    /// Create a cluster CA (certificate and private key).
+    Init {
+        /// Directory to write `ca.pem` and `ca-key.pem` into.
+        #[arg(long)]
+        out: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CertAction {
+    /// Issue a node certificate signed by the cluster CA.
+    Issue {
+        /// CA certificate (PEM).
+        #[arg(long)]
+        ca: String,
+        /// CA private key (PEM).
+        #[arg(long)]
+        ca_key: String,
+        /// Address the certificate must be valid for, for example `10.0.0.5:9000`.
+        #[arg(long)]
+        addr: String,
+        /// Node id, included in the certificate subject when supplied.
+        #[arg(long)]
+        node_id: Option<u64>,
+        /// Directory to write `node.pem` and `node-key.pem` into.
+        #[arg(long)]
+        out: String,
+    },
+}
 
 #[derive(Subcommand)]
 enum MembershipAction {
@@ -45,11 +80,21 @@ enum AuthAction {
         /// Key label
         #[arg(long, default_value = "default")]
         label: String,
+        /// Lifetime, for example `24h`, `90d`, or `30m`. Omit for no expiry.
+        #[arg(long)]
+        expires_in: Option<String>,
     },
     /// List keys for a user
     ListKeys {
         /// User id
         user_id: String,
+    },
+    /// Delete an API key by its hash (shown by `list-keys`)
+    DeleteKey {
+        /// User id
+        user_id: String,
+        /// Key hash (64 hex characters)
+        hash: String,
     },
     /// Create a role
     CreateRole {
@@ -108,112 +153,120 @@ struct Cli {
     command: Command,
 }
 
+#[derive(clap::Args)]
+struct NodeOptions {
+    /// Data directory path.
+    #[arg(long, default_value = "rekha-data", env = "REKHA_DATA_DIR")]
+    data_dir: String,
+    /// Public listen port.
+    #[arg(long, default_value_t = 8000, env = "REKHA_PORT")]
+    port: u16,
+    /// Internal listener port (Raft and forwarding). Defaults to 9000 for
+    /// `init` and `join`. It must differ from `--port`.
+    #[arg(long, env = "REKHA_INTERNAL_PORT")]
+    internal_port: Option<u16>,
+    /// This node's unique id. `0` assigns one: `init` uses 1, `join` asks the
+    /// cluster for the next free id.
+    #[arg(long, default_value_t = 0, env = "REKHA_NODE_ID")]
+    node_id: u64,
+    /// Raft heartbeat interval in milliseconds.
+    #[arg(long, env = "REKHA_HEARTBEAT_MS", default_value_t = 200)]
+    heartbeat_ms: u64,
+    /// Raft election timeout floor in milliseconds.
+    #[arg(long, env = "REKHA_ELECTION_MIN_MS", default_value_t = 800)]
+    election_min_ms: u64,
+    /// Raft election timeout ceiling in milliseconds.
+    #[arg(long, env = "REKHA_ELECTION_MAX_MS", default_value_t = 1600)]
+    election_max_ms: u64,
+    /// Path to the cluster CA certificate (PEM).
+    #[arg(long, env = "REKHA_TLS_CA")]
+    tls_ca: Option<String>,
+    /// Path to this node's TLS certificate (PEM).
+    #[arg(long, env = "REKHA_TLS_CERT")]
+    tls_cert: Option<String>,
+    /// Path to this node's TLS private key (PEM).
+    #[arg(long, env = "REKHA_TLS_KEY")]
+    tls_key: Option<String>,
+    /// Number of placement shards.
+    #[arg(long, env = "REKHA_SHARDS", default_value_t = 0)]
+    shards: u32,
+    /// Replicas per shard. Three tolerates one node loss.
+    #[arg(long, env = "REKHA_REPLICATION_FACTOR", default_value_t = 3)]
+    replication_factor: usize,
+    /// What a successful write promises about surviving a crash.
+    #[arg(
+        long,
+        env = "REKHA_WAL_DURABILITY",
+        default_value = "durable",
+        value_name = "durable|relaxed"
+    )]
+    wal_durability: rekha_engine::Durability,
+    /// Supply the first admin key from a file instead of generating one.
+    #[arg(long, env = "REKHA_ADMIN_KEY_FILE")]
+    admin_key_file: Option<String>,
+    /// Lifetime of the generated bootstrap admin key. `0` disables expiry.
+    #[arg(long, default_value = "24h", env = "REKHA_BOOTSTRAP_KEY_TTL")]
+    bootstrap_key_ttl: String,
+    /// Where to write the generated bootstrap admin key. Defaults to
+    /// `<data-dir>/bootstrap-admin.key`.
+    #[arg(long, env = "REKHA_BOOTSTRAP_KEY_OUT")]
+    bootstrap_key_out: Option<String>,
+    /// Legacy single-node mode: local WAL, no shards, no cluster metadata
+    /// placement. Used by recovery tests and for opening a pre-cluster data
+    /// directory.
+    #[arg(long, hide = true, default_value_t = false, env = "REKHA_SINGLE_NODE")]
+    single_node: bool,
+    /// Fixed initial topology, for tests and migration only.
+    #[arg(long, hide = true, default_value = "", env = "REKHA_PEERS")]
+    peers: String,
+    /// Initialize a fixed topology instead of the dynamic `init`/`join` flow.
+    #[arg(long, hide = true, default_value_t = false, env = "REKHA_BOOTSTRAP")]
+    bootstrap: bool,
+    /// Minimum log level. Raft internals stay at `warn` unless
+    /// `--log-filter` overrides them.
+    #[arg(long, value_enum, env = "REKHA_LOG_LEVEL")]
+    log_level: Option<telemetry::LogLevel>,
+    /// Full `tracing` filter directives, for example
+    /// `"debug,openraft=info"`. Overrides `--log-level`.
+    #[arg(long, env = "REKHA_LOG", value_name = "DIRECTIVES")]
+    log_filter: Option<String>,
+    /// Log output format. `auto` is text on a terminal and JSON otherwise.
+    #[arg(long, value_enum, env = "REKHA_LOG_FORMAT", default_value = "auto")]
+    log_format: telemetry::LogFormat,
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Start the API server.
-    Serve {
-        /// Data directory path.
-        #[arg(long, default_value = "rekha-data", env = "REKHA_DATA_DIR")]
-        data_dir: String,
-        /// Listen host.
-        #[arg(long, default_value = "0.0.0.0", env = "REKHA_HOST")]
-        host: String,
-        /// Listen port.
-        #[arg(long, default_value_t = 8000, env = "REKHA_PORT")]
-        port: u16,
-        /// Internal listener host (for Raft/WAL). Defaults to `host`.
-        #[arg(long, env = "REKHA_INTERNAL_HOST")]
-        internal_host: Option<String>,
-        /// Internal listener port. If set, Raft/WAL routes are served on a
-        /// separate listener for network isolation. Otherwise they share the
-        /// public listener.
-        #[arg(long, env = "REKHA_INTERNAL_PORT")]
-        internal_port: Option<u16>,
-        /// This node's unique id (must be unique across the cluster).
-        ///
-        /// On first start the id is written to `<data-dir>/node.id`; later
-        /// starts must match it. Two nodes sharing an id cannot be recovered
-        /// from, so a mismatch is refused rather than warned about.
-        #[arg(long, default_value_t = 1, env = "REKHA_NODE_ID")]
-        node_id: u64,
-        /// Cluster topology as `id@addr` pairs, for example
-        /// `1@10.0.0.1:8000,2@10.0.0.2:8000`.
-        ///
-        /// Every node must be listed, including this one, and the list must be
-        /// identical on every node. The address is the node's *internal*
-        /// listener, which is where Raft RPCs and WAL deltas go. Empty means
-        /// single-node mode. Positional `host:port` entries are rejected: ids
-        /// derived from list position renumber the cluster on insert.
-        #[arg(long, default_value = "", env = "REKHA_PEERS")]
-        peers: String,
-        /// Initialize the cluster from this node.
-        ///
-        /// Exactly one node in a *new* cluster sets this; every other node
-        /// starts and waits for a leader to reach it. Initializing from more
-        /// than one node lets them disagree about the member set.
-        #[arg(long, env = "REKHA_BOOTSTRAP", default_value_t = false)]
-        bootstrap: bool,
-        /// Join an existing cluster as a learner, by the address of any member.
-        ///
-        /// The node asks that member for the cluster's placement, so it routes
-        /// by the same owner sets as everyone else, but it starts no shard
-        /// groups and materializes no collections: hosting comes with promotion.
-        /// The leader admits it with `rekha membership add`, and until then it
-        /// is a node waiting for a leader.
-        ///
-        /// `--peers` must be empty. Inventing a voter set here is how a joining
-        /// node used to compute a placement none of its peers agreed with.
-        #[arg(long, env = "REKHA_JOIN")]
-        join: Option<String>,
-        /// Raft heartbeat interval in milliseconds.
-        #[arg(long, env = "REKHA_HEARTBEAT_MS", default_value_t = 200)]
-        heartbeat_ms: u64,
-        /// Raft election timeout floor in milliseconds.
-        ///
-        /// Must be well above the heartbeat interval, or heartbeats cannot
-        /// arrive fast enough to prevent elections.
-        #[arg(long, env = "REKHA_ELECTION_MIN_MS", default_value_t = 800)]
-        election_min_ms: u64,
-        /// Raft election timeout ceiling in milliseconds.
-        ///
-        /// This also sets the leader lease, and a follower waits
-        /// `lease + election_timeout` after the last heartbeat before
-        /// campaigning, so the failover bound is roughly twice this value.
-        #[arg(long, env = "REKHA_ELECTION_MAX_MS", default_value_t = 1600)]
-        election_max_ms: u64,
-        /// Path to TLS certificate file (PEM).
-        #[arg(long, env = "REKHA_TLS_CERT")]
-        tls_cert: Option<String>,
-        /// Path to TLS private key file (PEM).
-        #[arg(long, env = "REKHA_TLS_KEY")]
-        tls_key: Option<String>,
-        /// Number of placement shards.
-        ///
-        /// `0` chooses a default for the cluster size (4 shards per node). The
-        /// value is persisted in the data directory on first start and cannot
-        /// change: it is what collections were hashed by, so a different value
-        /// would move data that has not moved. Choose it for the size the
-        /// cluster is expected to reach, not its size today.
-        #[arg(long, env = "REKHA_SHARDS", default_value_t = 0)]
-        shards: u32,
-        /// Replicas per shard. Three tolerates one node loss.
-        ///
-        /// A two-replica group cannot reach quorum with either member down, so
-        /// this is a durability setting, not a cost setting.
-        #[arg(long, env = "REKHA_REPLICATION_FACTOR", default_value_t = 3)]
-        replication_factor: usize,
-        /// What a successful write promises about surviving a crash.
-        ///
-        /// `durable` fsyncs every WAL batch before acknowledging it (default);
-        /// `relaxed` acknowledges once the write reaches the OS, so a power
-        /// loss can lose recently acknowledged writes.
-        #[arg(
-            long,
-            env = "REKHA_WAL_DURABILITY",
-            default_value = "durable",
-            value_name = "durable|relaxed"
-        )]
-        wal_durability: rekha_engine::Durability,
+    /// Create a one-node cluster in a fresh data directory and serve it.
+    ///
+    /// Additional nodes join with `rekha join`. This node owns the first
+    /// placement and the first admin credential.
+    Init {
+        #[command(flatten)]
+        node: NodeOptions,
+    },
+    /// Join an existing cluster and serve this node.
+    ///
+    /// `--adv-address` is the address of a running member. This node derives
+    /// its own advertised address from the route to that member. Remote
+    /// membership requires `--tls-ca`, `--tls-cert` and `--tls-key`.
+    Join {
+        /// Address of a running member to join, for example `10.0.0.5:9000`.
+        /// The port defaults to 9000.
+        #[arg(long, env = "REKHA_JOIN_ADDRESS")]
+        adv_address: String,
+        #[command(flatten)]
+        node: NodeOptions,
+    },
+    /// Certificate authority operations.
+    Ca {
+        #[command(subcommand)]
+        action: CaAction,
+    },
+    /// Node certificate operations.
+    Cert {
+        #[command(subcommand)]
+        action: CertAction,
     },
     /// Check a data directory for damage, without modifying it.
     ///
@@ -319,6 +372,23 @@ enum Command {
         /// Initial collection to use.
         #[arg(long, short)]
         collection: Option<String>,
+        /// API key. Precedence: this flag, then --api-key-file, then
+        /// REKHA_API_KEY.
+        #[arg(long, hide_env_values = true)]
+        api_key: Option<String>,
+        /// Read the API key from this file (for example
+        /// `<data-dir>/bootstrap-admin.key`).
+        #[arg(long)]
+        api_key_file: Option<String>,
+        /// Emit one compact JSON object per command; no banner or prompts.
+        #[arg(long)]
+        json: bool,
+        /// HTTP timeout in seconds.
+        #[arg(long, default_value_t = 10)]
+        timeout: u64,
+        /// Cluster CA certificate (PEM) for an HTTPS node.
+        #[arg(long, env = "REKHA_TLS_CA")]
+        tls_ca: Option<String>,
     },
 }
 
@@ -357,10 +427,18 @@ enum CollectionAction {
 /// here already carries a `Display` message written for a human, so this is the
 /// one place that decides how it is shown. The exit code is unchanged (1).
 fn main() -> std::process::ExitCode {
+    // The workspace enables both rustls crypto backends (reqwest and
+    // axum-server pull different ones). Pick one explicitly before any TLS
+    // configuration is built, or rustls refuses to choose.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            if telemetry::is_active() {
+                tracing::error!(target: "rekha::node", error = %e, "fatal");
+            } else {
+                eprintln!("Error: {e}");
+            }
             std::process::ExitCode::FAILURE
         }
     }
@@ -375,6 +453,10 @@ fn main() -> std::process::ExitCode {
 /// single node and opened every collection.
 enum Topology {
     /// One process owns everything. There are no shards.
+    ///
+    /// Retained for legacy single-node data directories; new deployments
+    /// start as a one-node cluster.
+    #[allow(dead_code)]
     Single,
     /// A voting member of a sharded cluster, placed across these voters.
     Sharded(std::sync::Arc<rekha_cluster::Placement>),
@@ -404,6 +486,77 @@ impl Topology {
     }
 }
 
+/// Ask a running member to admit this node, and return the id it assigned plus
+/// the cluster's placement.
+///
+/// The node's own address is advertised here; it is not a flag separate from
+/// the seed. `seed` is the running member, `adv_addr` is this node.
+async fn join_cluster(
+    seed: &str,
+    node_id: u64,
+    adv_addr: &str,
+    client: &reqwest::Client,
+    tls: bool,
+) -> Result<(u64, rekha_cluster::Placement, Vec<(u64, String)>), Box<dyn std::error::Error>> {
+    let seed = seed.trim().trim_end_matches('/');
+    let base = if seed.contains("://") {
+        seed.to_string()
+    } else if tls {
+        format!("https://{seed}")
+    } else {
+        format!("http://{seed}")
+    };
+    let endpoint = format!("{base}/internal/cluster/join");
+    let body = serde_json::json!({ "node_id": node_id, "addr": adv_addr });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut last;
+    loop {
+        let request = client.post(&endpoint).json(&body);
+        match request.send().await {
+            Ok(response) if response.status().is_success() => {
+                let value: serde_json::Value = response.json().await?;
+                let assigned = value["node_id"]
+                    .as_u64()
+                    .ok_or("the join response has no node_id")?;
+                let config: rekha_cluster::PlacementConfig =
+                    serde_json::from_value(value["placement"].clone())?;
+                let placement = rekha_cluster::Placement::new(
+                    config.shard_count,
+                    config.replication_factor,
+                    config.voters,
+                )?;
+                let nodes = value["nodes"]
+                    .as_array()
+                    .map(|nodes| {
+                        nodes
+                            .iter()
+                            .filter_map(|node| {
+                                Some((
+                                    node["node_id"].as_u64()?,
+                                    node["addr"].as_str()?.to_string(),
+                                ))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok((assigned, placement, nodes));
+            }
+            Ok(response) => last = response.status().to_string(),
+            Err(e) => last = e.to_string(),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "could not join the cluster at {endpoint} after 60s ({last}). \
+                 `--adv-address` takes the internal address of a running member; check it, \
+                 and that its TLS certificate is signed by the same cluster CA."
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 /// Ask a cluster member for the placement this node must route by.
 ///
 /// A joining node has no `--peers`, so the only node it can ask is the one it
@@ -417,11 +570,10 @@ impl Topology {
 /// # Errors
 ///
 /// Returns a message naming the endpoint and the last thing it heard, because
-/// "connection refused" from a shell script says nothing about which flag or
-/// secret is wrong.
+/// "connection refused" from a shell script says nothing about which flag is
+/// wrong.
 async fn fetch_placement(
     url: &str,
-    secret: Option<&str>,
 ) -> Result<rekha_cluster::Placement, Box<dyn std::error::Error>> {
     let endpoint = format!(
         "{}/internal/cluster/placement",
@@ -438,10 +590,7 @@ async fn fetch_placement(
     // Assigned by every non-successful attempt before it is read below.
     let mut last;
     loop {
-        let mut request = client.get(&endpoint);
-        if let Some(secret) = secret {
-            request = request.header("x-rekha-cluster-secret", secret);
-        }
+        let request = client.get(&endpoint);
         match request.send().await {
             Ok(response) if response.status().is_success() => {
                 let config: rekha_cluster::PlacementConfig = response.json().await?;
@@ -456,7 +605,8 @@ async fn fetch_placement(
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "could not learn the cluster's placement from {endpoint} after 60s ({last}).                  --join takes the address of a running member; check it, and that                  REKHA_CLUSTER_SECRET matches"
+                "could not learn the cluster's placement from {endpoint} after 60s ({last}). \
+                 `join --adv-address` takes the internal address of a running member."
             )
             .into());
         }
@@ -494,7 +644,16 @@ fn cli_http_client() -> Result<Client, reqwest::Error> {
         headers.insert("x-chroma-token", value.clone());
         headers.insert("x-api-key", value);
     }
-    Client::builder().default_headers(headers).build()
+    let mut builder = Client::builder().default_headers(headers);
+    // Public HTTPS uses the cluster CA. Reading it here keeps every command
+    // working against a TLS node; `cert init`/system trust is not required.
+    if let Ok(path) = std::env::var("REKHA_TLS_CA")
+        && let Ok(bytes) = std::fs::read(path)
+        && let Ok(cert) = reqwest::Certificate::from_pem(&bytes)
+    {
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build()
 }
 
 #[tokio::main]
@@ -503,926 +662,90 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let client = cli_http_client()?;
 
     match cli.command {
-        Command::Serve {
-            data_dir,
-            host,
-            port,
-            internal_host,
-            internal_port,
-            node_id,
-            peers,
-            bootstrap,
-            join,
-            heartbeat_ms,
-            election_min_ms,
-            election_max_ms,
-            tls_cert,
-            tls_key,
-            shards,
-            replication_factor,
-            wal_durability,
-        } => {
-            use std::sync::Arc;
-
-            use rekha_api::{AppState, internal_router, public_router, router};
-            use std::sync::atomic::AtomicBool;
-
-            use rekha_cluster::{
-                ClusterStateMachine, LeaderTracker, NodeIdentity, PeerDirectory, Placement,
-                RaftNetworkFactoryImpl, RedbLogStore, ShardCluster, ShardId, parse_peers,
-            };
-            use rekha_engine::{Engine, EngineConfig};
-            use rekha_storage::{LocalStorage, RedbCatalog};
-
-            tracing_subscriber::fmt::init();
-
-            // Two listeners on one port fail with an `Address already in use`
-            // after Raft has started, which leaves a half-initialized data
-            // directory and a misleading error. It is a configuration mistake;
-            // refuse it before anything opens.
-            if internal_port == Some(port) {
-                return Err(
-                    "--internal-port must differ from --port: the internal listener would \
-                     collide with the public one"
-                        .into(),
-                );
-            }
-
-            let wal_dir = std::path::PathBuf::from(&data_dir).join("wal");
-            std::fs::create_dir_all(&wal_dir)?;
-
-            // A node id belongs to a data directory. Refusing on mismatch keeps
-            // a replaced or cloned disk from campaigning under an id another
-            // node already holds.
-            let identity = NodeIdentity::open_or_create(std::path::Path::new(&data_dir), node_id)?;
-            let node_id = identity.node_id();
-
-            // The pepper is optional. Keys are high-entropy, so a stolen
-            // catalog yields hashes that cannot be cracked; the pepper is
-            // defence in depth for deployments that want a secret the data
-            // directory does not contain.
-            let pepper = rekha_core::auth::pepper_from_env();
-            let will_cluster = !peers.trim().is_empty() || join.is_some();
-
-            // Internal routes fail closed without a secret. That includes a
-            // joining node, whose `--peers` is empty: it would otherwise be
-            // unable to ask a member for the placement, and Raft traffic to it
-            // would be rejected, so the cluster would silently never form.
-            // Validated before the catalog opens so a bad secret cannot leave
-            // a half-initialized data directory behind.
-            let cluster_secret = std::env::var("REKHA_CLUSTER_SECRET").ok();
-            if will_cluster {
-                match cluster_secret.as_deref() {
-                    None => {
-                        return Err(
-                            "REKHA_CLUSTER_SECRET must be set on any node that takes part in \
-                             consensus; the internal routes refuse unauthenticated calls, so \
-                             without it Raft traffic is rejected and the cluster silently never \
-                             forms"
-                                .into(),
-                        );
-                    }
-                    Some(secret) if secret.len() < 32 => {
-                        return Err(format!(
-                            "REKHA_CLUSTER_SECRET is {} bytes; use at least 32 random bytes. \
-                             The secret authenticates every internal Raft and forwarding call, \
-                             so a short value is a guessable cluster-wide credential.",
-                            secret.len()
-                        )
-                        .into());
-                    }
-                    Some(_) => {}
-                }
-            }
-
-            let catalog = Arc::new(RedbCatalog::open_with_pepper(
-                std::path::PathBuf::from(&data_dir).join("catalog.redb"),
-                pepper.clone(),
-            )?);
-            let storage = Arc::new(LocalStorage::new(
-                std::path::PathBuf::from(&data_dir).join("objects"),
-            ));
-            // Cluster mode gets its durability from the Raft log, so the engine
-            // must not also append to its own WAL: that would fsync every write
-            // twice. Single-node mode is unchanged. Which mode this is comes
-            // from the placement below, not from a flag: the flag is an input.
-
-            // Topology: ids are data, not position.
-            let peer_list = parse_peers(&peers)?;
-            if !peer_list.is_empty() && !peer_list.iter().any(|p| p.node_id == node_id) {
-                return Err(format!(
-                    "--peers does not list this node (id {node_id}). Every node must be listed, \
-                     including itself, so that the topology string is identical on every node: \
-                     {peers}"
-                )
-                .into());
-            }
-            // One address book for the process. It is seeded from `--peers` and
-            // extended by committed membership entries, and every component
-            // that has to reach a node shares it: the Raft network factories,
-            // request forwarding, and the state machine that applies the entry.
-            let peer_dir = PeerDirectory::new(&peer_list);
-
-            // A join is told where the cluster is by the cluster. Accepting
-            // `--peers` here would make this node derive a voter set containing
-            // itself, which is a placement none of the existing members share.
-            if join.is_some() && !peers.trim().is_empty() {
-                return Err(
-                    "--join means the cluster tells this node where everyone is, so \
-                            --peers must be empty. A joining node has no placement of its own."
-                        .into(),
-                );
-            }
-            if join.is_some() && bootstrap {
-                return Err(
-                    "--join and --bootstrap describe different clusters: a joining node \
-                            is admitted by an existing one, not initialising a new one."
-                        .into(),
-                );
-            }
-
-            // Placement is a property of the cluster, not of a start. All three
-            // of its inputs — shard count, replication factor, voter set — are
-            // persisted in the data directory, so a node restarted with any of
-            // them changed is refused instead of silently disagreeing with its
-            // peers about where the data lives. `--peers` seeds that document
-            // on a first start and is validated against it afterwards.
-            let placement = Placement::open(
-                std::path::Path::new(&data_dir),
-                shards,
-                replication_factor,
-                &peer_dir.ids(),
-            )?;
-
-            let topology = match (join.as_deref(), placement) {
-                (Some(_), Some(_)) => {
-                    return Err(
-                        "this data directory already has a placement, so it is already \
-                                part of a cluster. Start it without --join."
-                            .into(),
-                    );
-                }
-                (Some(url), None) => {
-                    let placement = fetch_placement(url, cluster_secret.as_deref()).await?;
-                    Topology::Joining(std::sync::Arc::new(placement))
-                }
-                (None, Some(placement)) => Topology::Sharded(std::sync::Arc::new(placement)),
-                (None, None) => Topology::Single,
-            };
-            match &topology {
-                Topology::Sharded(placement) => println!(
-                    "Placement: {} shards x {} replicas across {} nodes",
-                    placement.shard_count(),
-                    placement.replication_factor(),
-                    placement.voters().len()
-                ),
-                Topology::Joining(placement) => println!(
-                    "Node {node_id}: joining {} shards x {} replicas across {} voters as a \
-                     learner; it hosts no shards until it is admitted and promoted",
-                    placement.shard_count(),
-                    placement.replication_factor(),
-                    placement.voters().len()
-                ),
-                Topology::Single => {}
-            }
-
-            // The shards this node replicates, computed once and used for both
-            // the engine's row filter and the consensus groups it runs. A node
-            // that filtered with one set and voted with another would open data
-            // it does not own, or refuse data it does.
-            let hosted_shards: Vec<ShardId> = match &topology {
-                Topology::Sharded(placement) => (0..placement.shard_count())
-                    .map(ShardId)
-                    .filter(|shard| placement.owns(*shard, node_id))
-                    .collect(),
-                // A joining node routes but must not host: whether it is
-                // destined to own a shard is a decision that comes with
-                // promotion, not with reading someone else's placement.
-                Topology::Single | Topology::Joining(_) => Vec::new(),
-            };
-            let config = EngineConfig {
-                // Which catalog rows are this node's data.
-                node_id,
-                scope: topology.engine_scope(&hosted_shards),
-                durability: wal_durability,
-                apply_mode: if topology.is_clustered() {
-                    rekha_engine::ApplyMode::Committed
-                } else {
-                    rekha_engine::ApplyMode::Durable
-                },
-                ..EngineConfig::default()
-            };
-            if !wal_durability.is_durable() {
-                eprintln!(
-                    "WARN: WAL durability is `{}` — a power loss can discard writes that \
-                     were already acknowledged. Use `--wal-durability durable` for production.",
-                    wal_durability
-                );
-            }
-            println!("WAL durability: {wal_durability}");
-            let apply_mode = config.apply_mode;
-            // Kept for the clustered bootstrap below, which asks the concrete
-            // catalog "is this store fresh?" before proposing anything.
-            let catalog_for_bootstrap = catalog.clone();
-            let engine = Arc::new(Engine::open(catalog, storage, &wal_dir, config)?);
-
-            // Built-in roles are materialised from one table on every node, with
-            // ids derived from the role name, so the same role is the same row
-            // everywhere. They are not log entries — which is exactly why the
-            // ids must be deterministic rather than random per node.
-            engine.catalog().ensure_builtin_roles()?;
-            let env_key = std::env::var("REKHA_API_KEY").ok();
-            // The bootstrap key is stored as a fast hash, so it has to be high
-            // entropy. Length is a proxy, but it rejects the wordlist values
-            // that actual deployments paste in.
-            if let Some(key) = env_key.as_deref()
-                && key.len() < 32
-            {
-                return Err(format!(
-                    "REKHA_API_KEY is {} bytes; use at least 32 (for example \
-                     `openssl rand -hex 16`). The key is stored as a hash, and a short value is \
-                     recoverable from a stolen catalog.",
-                    key.len()
-                )
-                .into());
-            }
-            if topology.is_clustered() && env_key.is_none() {
-                return Err(
-                    "REKHA_API_KEY must be set on every node in a cluster: without it each \
-                     node mints its own superadmin and prints a key that authenticates only \
-                     against the node that printed it"
-                        .into(),
-                );
-            }
-            // A clustered deployment writes its bootstrap user through the log
-            // below, once a leader exists. Doing it here would mint a user on
-            // every node, each with a different id, and only the leader's would
-            // survive the next snapshot.
-            if !topology.is_clustered()
-                && let Some((uid, key)) = engine
-                    .catalog()
-                    .bootstrap_superadmin_if_empty(env_key.clone())?
-            {
-                println!("BOOTSTRAP: Created superadmin user {uid} with API key: {key}");
-                eprintln!("BOOTSTRAP: Save this key — it will not be shown again.");
-            }
-
-            // Whether this node already holds the cluster's bootstrap
-            // credentials. A fresh cluster starts false and the metadata apply
-            // flips it; a restart, or a node restored from a snapshot with
-            // users, starts true. `/ready` gates on it so a client cannot
-            // authenticate before the role assignment has landed.
-            let bootstrap_ready =
-                Arc::new(AtomicBool::new(!engine.catalog().list_users()?.is_empty()));
-
-            // Create Raft components.
-            let mut log_store =
-                RedbLogStore::open(std::path::PathBuf::from(&data_dir).join("raft_log.redb"))?;
-            // If this log was previously compacted, the entries that carried
-            // the membership and the applied boundary are gone. Both have to be
-            // restored before Raft starts, or it asks for a prefix that no
-            // longer exists and refuses to start.
-            let purge_watermark = log_store.purge_watermark().await;
-            let mut sm = ClusterStateMachine::new();
-            sm.set_bootstrap_ready_flag(bootstrap_ready.clone());
-            // Replicated RBAC/collection operations are applied by the state
-            // machine, not the HTTP handlers, so it must hold the catalog or
-            // every replicated administrative change silently no-ops.
-            sm.set_catalog(engine.catalog());
-            sm.set_engine(engine.clone() as Arc<dyn rekha_cluster::EngineSnapshotProvider>);
-            // The state machine is what learns a new node's address when the
-            // entry commits, so it has to write into the same directory the
-            // network factory reads from.
-            sm.set_addresses(peer_dir.clone());
-            let apply_failure = Arc::new(AtomicBool::new(false));
-            sm.set_apply_failure_flag(apply_failure.clone());
-            // Where this group's snapshots live. A clustered node must have one:
-            // openraft only asks for a snapshot when a follower is behind the
-            // purged prefix, and a node that cannot answer that has no way to
-            // recover the follower.
-            // Under the engine's storage directory (beside the WALs and
-            // checkpoints), so the archive and the staging area are on the same
-            // filesystem as the data they describe.
-            let snapshot_root = wal_dir.join("snapshots");
-            sm.set_snapshot_store(Arc::new(rekha_cluster::SnapshotStore::open(
-                snapshot_root.join("metadata"),
-                sm.group_label(),
-            )?));
-
-            // Resume from the compaction boundary. Without this, the state
-            // machine reports "applied nothing" and openraft tries to replay
-            // the purged prefix.
-            //
-            // Everything here is gated on an actual purge. On a first start the
-            // log is intact and replay reconstructs all of it; seeding it early
-            // would give the node a voter set before the cluster has been
-            // initialised, which changes election behaviour rather than
-            // recovering it.
-            if let Some(boundary) = purge_watermark {
-                // The maps this machine carries in a snapshot are normally
-                // rebuilt by replaying the log. Those entries are gone, so seed
-                // them from the sources that are durable regardless: the
-                // catalog for placement, the peer list for addresses.
-                sm.seed_nodes(
-                    peer_dir
-                        .ids()
-                        .into_iter()
-                        .filter_map(|id| peer_dir.addr(id).map(|addr| (id, addr))),
-                );
-                if let Err(e) = sm.seed_placements(engine.catalog().as_ref()) {
-                    // Not fatal: a node that routes by catalog row still serves,
-                    // and this only affects what a future snapshot would contain.
-                    eprintln!("placement could not be rebuilt from the catalog: {e}");
-                }
-                let voters: Vec<u64> = match &topology {
-                    Topology::Sharded(placement) | Topology::Joining(placement) => {
-                        placement.voters().to_vec()
-                    }
-                    Topology::Single => vec![node_id],
-                };
-                sm.resume_from(Some(boundary), seeded_membership(voters, Some(boundary)));
-                println!(
-                    "Resuming after log compaction at index {}: state before it is in \
-                     durable storage, not in the log",
-                    boundary.index
-                );
-            }
-            let network = RaftNetworkFactoryImpl::new(peer_dir.clone())
-                .with_cluster_secret(cluster_secret.clone());
-            // Election timing is a durability-adjacent decision, so it is
-            // validated rather than trusted. A heartbeat that cannot outpace
-            // the election floor produces a cluster that elects under load for
-            // no reason; a ceiling below the floor is a config error that
-            // openraft would otherwise absorb silently.
-            if election_min_ms <= heartbeat_ms * 2 {
-                return Err(format!(
-                    "--election-min-ms ({election_min_ms}) must exceed twice \
-                     --heartbeat-ms ({heartbeat_ms}): heartbeats could not arrive fast \
-                     enough to prevent elections"
-                )
-                .into());
-            }
-            if election_max_ms < election_min_ms {
-                return Err(format!(
-                    "--election-max-ms ({election_max_ms}) is below \
-                     --election-min-ms ({election_min_ms})"
-                )
-                .into());
-            }
-
-            // Snapshotting is what purges the Raft log, and purging shortens the
-            // history a node can replay. Two recoveries have to stay possible:
-            //
-            // * a node that **restarts** resumes from the purge watermark, since
-            //   its applied state is in durable storage;
-            // * a node that **fell behind** is repaired by installing a snapshot
-            //   the leader persisted and streams in chunks.
-            //
-            // Both are implemented and tested. The default stays off anyway: with
-            // purge enabled, membership is reconstructed from the placement
-            // document at the watermark, which is sound only while membership is
-            // static — promotion and removal are not implemented yet. An operator
-            // who needs the disk bound back can enable it for a cluster that is
-            // not being resized.
-            let snapshot_every: u64 = match std::env::var("REKHA_SNAPSHOT_EVERY_N_LOGS") {
-                Ok(raw) => raw.trim().parse().map_err(|e| {
-                    format!(
-                        "REKHA_SNAPSHOT_EVERY_N_LOGS must be a whole number of log entries \
-                         (0 disables snapshotting): {e}"
-                    )
-                })?,
-                Err(std::env::VarError::NotPresent) => 0,
-                Err(e) => return Err(format!("REKHA_SNAPSHOT_EVERY_N_LOGS: {e}").into()),
-            };
-            let snapshot_policy = if snapshot_every == 0 {
-                openraft::SnapshotPolicy::Never
-            } else {
-                openraft::SnapshotPolicy::LogsSinceLast(snapshot_every)
-            };
-            match snapshot_policy {
-                openraft::SnapshotPolicy::Never => println!(
-                    "Raft snapshots: disabled (the log is never purged). Set \
-                     REKHA_SNAPSHOT_EVERY_N_LOGS to enable stream compaction."
-                ),
-                openraft::SnapshotPolicy::LogsSinceLast(n) => {
-                    println!(
-                        "Raft snapshots: every {n} log entries, keeping {n}; a replica that \
-                         falls behind is repaired by a streamed snapshot"
-                    );
-                    if topology.is_clustered() {
-                        eprintln!(
-                            "warning: snapshotting is enabled. Membership is reconstructed from \
-                             the placement document after a purge, which is correct only while \
-                             nodes are not added or removed. Keep --shards and the peer list \
-                             fixed for the life of this data directory."
-                        );
-                    }
-                }
-            }
-
-            let raft_config = Arc::new(openraft::Config {
-                heartbeat_interval: heartbeat_ms,
-                election_timeout_min: election_min_ms,
-                election_timeout_max: election_max_ms,
-                replication_lag_threshold: 10000,
-                snapshot_policy,
-                // A snapshot is the one RPC whose cost is a function of corpus
-                // size, and openraft's default is 200 ms. That value is a
-                // sensible bound for a heartbeat and a permanent barrier to
-                // recovery for an archive: a lagging replica would time out on
-                // every attempt, forever. Ten minutes covers a multi-gigabyte
-                // transfer on a slow link; the per-chunk requests still fail
-                // fast if the peer is gone.
-                install_snapshot_timeout: 10 * 60 * 1000,
-                // openraft keeps 1,000 entries *before* a snapshot by default,
-                // so a snapshot alone does not purge anything until the log is
-                // far past the threshold. The same knob bounds that history:
-                // "compact every N, keep N" is one number an operator can reason
-                // about, and a small value lets the purge path be tested without
-                // writing thousands of entries.
-                max_in_snapshot_log_to_keep: snapshot_every.max(1),
-                ..Default::default()
-            });
-
-            let shard_cluster_registry = match &topology {
-                Topology::Sharded(placement) | Topology::Joining(placement) => {
-                    Some(Arc::new(ShardCluster::new(placement.clone())))
-                }
-                Topology::Single => None,
-            };
-            if let Some(ref sc) = shard_cluster_registry {
-                sm.set_shards(sc.clone(), std::path::PathBuf::from(&data_dir));
-            }
-
-            let raft = Arc::new(
-                openraft::Raft::<rekha_cluster::RaftTypeConfig>::new(
-                    node_id,
-                    // Cloned because every shard group below builds its own
-                    // `Raft` from the same timing configuration.
-                    raft_config.clone(),
-                    network,
-                    log_store,
-                    sm,
-                )
-                .await
-                .map_err(|e| format!("metadata Raft initialization failed: {e}"))?,
-            );
-
-            // Only the bootstrap node initializes. Every other node starts as a
-            // follower with an empty log and waits for a leader to reach it;
-            // letting each node initialize with its own member list is how a
-            // cluster ends up with two disagreeing configurations.
-            //
-            // Single-node mode (no peers) bootstraps itself so the default
-            // `rekha serve` still works with no flags. A joining node must not:
-            // it is empty on purpose and waits to be admitted by a cluster that
-            // already exists.
-            let should_bootstrap = bootstrap || !topology.is_clustered();
-            if should_bootstrap {
-                let raft_clone = raft.clone();
-                let members: std::collections::BTreeSet<u64> = peer_dir.ids().into_iter().collect();
-                let members = if members.is_empty() {
-                    // Single-node mode with no --peers.
-                    std::collections::BTreeSet::from([node_id])
-                } else {
-                    members
-                };
-                // Where every member lives, to be written into the log below.
-                let known: Vec<(u64, String)> = peer_dir
-                    .ids()
-                    .into_iter()
-                    .filter_map(|id| peer_dir.addr(id).map(|addr| (id, addr)))
-                    .collect();
-                let clustered = topology.is_clustered();
-                let env_key_for_bootstrap = env_key.clone();
-                tokio::spawn(async move {
-                    // initialize() waits for a quorum, which may not be up yet,
-                    // so it must not block server startup.
-                    match raft_clone.initialize(members).await {
-                        Ok(_) => {
-                            println!("Node {node_id}: initialized cluster");
-                            // The address book has to live in the log, not only
-                            // in each node's flags. A node that joins later
-                            // replays this log with an empty `--peers`, and it
-                            // cannot reach peers it never learned about.
-                            for (member, addr) in known {
-                                let mut attempts = 0;
-                                loop {
-                                    let entry = rekha_cluster::ClusterOperation::AddNode {
-                                        node_id: member,
-                                        addr: addr.clone(),
-                                    };
-                                    match raft_clone.client_write(entry).await {
-                                        Ok(_) => break,
-                                        Err(e) if attempts >= 50 => {
-                                            eprintln!(
-                                                "Node {node_id}: could not record where node \
-                                                 {member} lives: {e}. A node joining later will \
-                                                 not be able to reach it."
-                                            );
-                                            break;
-                                        }
-                                        Err(_) => {
-                                            // initialize() returns before this
-                                            // node is guaranteed to be the
-                                            // leader that has to write.
-                                            attempts += 1;
-                                            tokio::time::sleep(std::time::Duration::from_millis(
-                                                200,
-                                            ))
-                                            .await;
-                                        }
-                                    }
-                                }
-                            }
-                            if clustered {
-                                bootstrap_superadmin_via_log(
-                                    &raft_clone,
-                                    &catalog_for_bootstrap,
-                                    env_key_for_bootstrap,
-                                )
-                                .await;
-                            }
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if msg.contains("AlreadyInitialized") || msg.contains("leader") {
-                                println!("Node {node_id}: cluster already initialized");
-                            } else {
-                                eprintln!("Node {node_id}: Raft init error: {e}");
-                            }
-                        }
-                    }
-                });
-            } else {
-                println!(
-                    "Node {node_id}: not the bootstrap node; waiting for an elected leader. \
-                     If no node was started with --bootstrap, the cluster will never elect one."
-                );
-            }
-
-            // The single source of truth for leadership, read from consensus.
-            let tracker = LeaderTracker::spawn(raft.clone(), peer_dir.clone());
-
-            // One Raft per shard this node replicates. A node that is not an
-            // owner has no instance, which makes "this is not my data"
-            // structural rather than a check in a handler.
-            let shard_cluster = match &topology {
-                Topology::Sharded(placement) | Topology::Joining(placement) => {
-                    let placement = placement.clone();
-                    let log_dir = std::path::PathBuf::from(&data_dir).join("raft_log");
-                    std::fs::create_dir_all(&log_dir)?;
-                    let cluster = shard_cluster_registry
-                        .clone()
-                        .ok_or("shard cluster registry missing")?;
-                    for shard in &hosted_shards {
-                        let index = shard.0;
-                        let mut log_store =
-                            RedbLogStore::open(log_dir.join(format!("shard-{index}.redb")))?;
-                        let purge_watermark = log_store.purge_watermark().await;
-                        let mut shard_sm = ClusterStateMachine::for_shard(node_id, *shard);
-                        shard_sm.set_catalog(engine.catalog());
-                        shard_sm.set_engine(
-                            engine.clone() as Arc<dyn rekha_cluster::EngineSnapshotProvider>
-                        );
-                        shard_sm.set_apply_failure_flag(apply_failure.clone());
-                        let snapshot_root = wal_dir.join("snapshots");
-                        shard_sm.set_snapshot_store(Arc::new(rekha_cluster::SnapshotStore::open(
-                            snapshot_root.join(format!("shard-{index}")),
-                            shard_sm.group_label(),
-                        )?));
-                        // Same resume logic as the metadata group, and gated the
-                        // same way: only a purged log needs its membership and
-                        // placement reconstructed rather than replayed.
-                        if let Some(boundary) = purge_watermark {
-                            shard_sm.seed_nodes(
-                                peer_dir
-                                    .ids()
-                                    .into_iter()
-                                    .filter_map(|id| peer_dir.addr(id).map(|addr| (id, addr))),
-                            );
-                            if let Err(e) = shard_sm.seed_placements(engine.catalog().as_ref()) {
-                                eprintln!(
-                                    "shard {index}: placement could not be rebuilt from the \
-                                     catalog: {e}"
-                                );
-                            }
-                            shard_sm.resume_from(
-                                Some(boundary),
-                                seeded_membership(
-                                    placement.owners(*shard).iter().copied(),
-                                    Some(boundary),
-                                ),
-                            );
-                        }
-                        let network = RaftNetworkFactoryImpl::new(peer_dir.clone())
-                            .with_group(ShardCluster::group_id(*shard))
-                            .with_cluster_secret(cluster_secret.clone());
-                        let shard_raft = Arc::new(
-                            openraft::Raft::<rekha_cluster::RaftTypeConfig>::new(
-                                node_id,
-                                raft_config.clone(),
-                                network,
-                                log_store,
-                                shard_sm,
-                            )
-                            .await
-                            .map_err(|e| {
-                                format!("shard {shard} Raft initialization failed: {e}")
-                            })?,
-                        );
-
-                        // Exactly one node initializes a group: its first
-                        // owner. Every other owner starts uninitialized and is
-                        // reached by the leader's append-entries once the group
-                        // exists.
-                        let owners = placement.owners(*shard);
-                        if owners.first() == Some(&node_id) {
-                            let raft = shard_raft.clone();
-                            let members: std::collections::BTreeSet<u64> =
-                                owners.iter().copied().collect();
-                            tokio::spawn(async move {
-                                // initialize() waits for a quorum, and the other
-                                // owners may not be listening yet, so this cannot
-                                // block startup. A group that is never
-                                // initialized holds no data and never will, which
-                                // is why it retries rather than giving up.
-                                loop {
-                                    match raft.initialize(members.clone()).await {
-                                        Ok(()) => break,
-                                        Err(e) if e.to_string().contains("AlreadyInitialized") => {
-                                            break;
-                                        }
-                                        Err(e) => {
-                                            eprintln!("shard {index} group init: {e}; retrying");
-                                            tokio::time::sleep(std::time::Duration::from_millis(
-                                                500,
-                                            ))
-                                            .await;
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                        cluster.insert(*shard, shard_raft);
-                    }
-                    let hosted = cluster.shards();
-                    println!(
-                        "Shard groups: this node hosts {} of {} {hosted:?}",
-                        hosted.len(),
-                        placement.shard_count()
-                    );
-                    Some(cluster)
-                }
-                Topology::Single => None,
-            };
-
-            let api_key = env_key;
-            if api_key.is_none() {
-                // Only warn if RBAC has no users either — otherwise RBAC handles auth.
-                let has_users = engine
-                    .catalog()
-                    .list_users()
-                    .map(|u| !u.is_empty())
-                    .unwrap_or(false);
-                if !has_users {
-                    eprintln!(
-                        "WARN: REKHA_API_KEY is not set and no RBAC users exist — API is running without authentication."
-                    );
-                }
-            }
-            // The data path and the engine's durability model must agree. If
-            // they do not, writes are acknowledged by one half and refused by
-            // the other, which reads to a client as success and to a reader as
-            // an empty collection.
-            let data_via_log = topology.is_clustered();
-            let engine_is_committed = apply_mode == rekha_engine::ApplyMode::Committed;
-            if data_via_log != engine_is_committed {
-                return Err(format!(
-                    "inconsistent write path: data_via_log={data_via_log} but the engine is \
-                     configured with apply_mode={:?}. Clustered deployments must use \
-                     ApplyMode::Committed; single-node must use ApplyMode::Durable",
-                    apply_mode
-                )
-                .into());
-            }
-            println!(
-                "Write path: {}",
-                if data_via_log {
-                    "Raft log (cluster)"
-                } else {
-                    "local WAL (single node)"
-                }
-            );
-
-            let allow_open = host == "127.0.0.1" || host == "localhost";
-            let state = AppState::new(
-                engine.clone(),
-                Some(raft.clone()),
-                rekha_api::ServerConfig {
-                    tenant: "default_tenant".into(),
-                    database: "default_database".into(),
-                    api_key,
-                    cluster_secret: cluster_secret.clone(),
-                    pepper,
-                    allow_open_mode: allow_open,
-                },
-            )
-            .with_peer_directory(peer_dir.clone())
-            .with_leader_tracker(tracker.clone())
-            .with_apply_failure_flag(apply_failure.clone())
-            .with_bootstrap_ready_flag(bootstrap_ready.clone())
-            .with_data_via_log(topology.is_clustered())
-            .with_node_id(node_id)
-            .with_raft_config(raft_config.clone());
-            let state = match shard_cluster.clone() {
-                Some(cluster) => state.with_shards(cluster),
-                None => state,
-            };
-            let state = Arc::new(state);
-
-            if let Some(ref sc) = shard_cluster {
-                rekha_cluster::rebalancer::spawn_auto_rebalancer(
-                    node_id,
-                    raft.clone(),
-                    sc.clone(),
-                    peer_dir.clone(),
-                    reqwest::Client::builder()
-                        .no_proxy()
-                        .build()
-                        .unwrap_or_default(),
-                    cluster_secret.clone(),
-                );
-            }
-
-            // Data reaches this node as committed log entries, so there is no
-            // replication loop to run. What remains is housekeeping: a
-            // checkpoint is no longer durability in cluster mode — the log is —
-            // so it moves off the write path entirely and runs here instead.
-            // That removes the checkpoint from the write tail, which is what
-            // made p99 four hundred milliseconds while p50 was twenty.
-            if topology.is_clustered() {
-                let engine_clone = engine.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                        let engine = engine_clone.clone();
-                        match tokio::task::spawn_blocking(move || engine.checkpoint_if_due()).await
-                        {
-                            Ok(Ok(0)) => {}
-                            Ok(Ok(n)) => println!("checkpoint: {n} collection(s)"),
-                            Ok(Err(e)) => eprintln!("background checkpoint failed: {e}"),
-                            Err(e) => eprintln!("background checkpoint task failed: {e}"),
-                        }
-                    }
-                });
-            }
-
-            if !peers.is_empty() {
-                println!("Peers: {peers}");
-            }
-
-            // Initialize the metrics exporter if configured.
-            //
-            // Loopback only. The exporter's own listener cannot authenticate a
-            // scrape, and this endpoint reports cluster topology (term, applied
-            // index, quorum age) that a caller should not have to guess access
-            // to. An operator scraping from another pod uses a sidecar, a
-            // service mesh, or the pod network namespace; there is deliberately
-            // no flag that puts an unauthenticated endpoint on every interface.
-            if let Ok(metrics_port) = std::env::var("REKHA_METRICS_PORT") {
-                let port: u16 = metrics_port.parse().map_err(|_| {
-                    format!("REKHA_METRICS_PORT must be a valid port, got `{metrics_port}`")
-                })?;
-                let host_str =
-                    std::env::var("REKHA_METRICS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
-                let parsed: std::net::IpAddr = host_str.parse().map_err(|_| {
-                    format!("REKHA_METRICS_HOST must be an IP address, got `{host_str}`")
-                })?;
-                let allow_unauthenticated = std::env::var("REKHA_ALLOW_UNAUTHENTICATED_METRICS")
-                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                    .unwrap_or(false);
-                if !parsed.is_loopback() && !allow_unauthenticated {
-                    return Err(format!(
-                        "REKHA_METRICS_HOST=`{host_str}` is not a loopback address, and the \
-                         metrics listener cannot authenticate scrapes. Bind 127.0.0.1 and \
-                         scrape through a sidecar or reverse proxy instead."
-                    )
-                    .into());
-                }
-                let metrics_addr = std::net::SocketAddr::new(parsed, port);
-                metrics_exporter_prometheus::PrometheusBuilder::new()
-                    .with_http_listener(metrics_addr)
-                    .install()?;
-                println!("Metrics available at http://{metrics_addr}/metrics");
-            }
-
-            // After the exporter is installed: readings taken before then are
-            // dropped, and a gauge that is never set afterwards never registers
-            // with the recorder at all.
-            spawn_raft_metrics(raft.clone());
-            if let Some(ref sc) = shard_cluster {
-                spawn_shard_raft_metrics(sc.clone());
-            }
-            spawn_raft_log_size_metrics(std::path::PathBuf::from(&data_dir));
-
-            // If --internal-port is set, run separate listeners for public and
-            // internal routes. Otherwise use a single combined router.
-            if let Some(internal_port) = internal_port {
-                let ihost = internal_host.unwrap_or_else(|| host.clone());
-                let public_app = public_router(state.clone());
-                let internal_app = internal_router(state.clone());
-                let public_addr = format!("{host}:{port}");
-                let internal_addr = format!("{ihost}:{internal_port}");
-
-                if let (Some(cert), Some(key)) = (&tls_cert, &tls_key) {
-                    // TLS path: serve both listeners via axum-server.
-                    let config =
-                        axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-                    // Clone config for the second listener (RustlsConfig is not Clone
-                    // in older versions — reload from the same files).
-                    let config2 =
-                        axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-                    let handle = axum_server::Handle::<std::net::SocketAddr>::new();
-                    let handle_clone = handle.clone();
-                    let handle2 = handle.clone();
-                    tokio::spawn(async move {
-                        shutdown_signal().await;
-                        handle_clone.graceful_shutdown(None);
-                        handle2.graceful_shutdown(None);
-                    });
-                    println!(
-                        "RekhaDB node {node_id} public TLS on {public_addr}, internal TLS on {internal_addr}"
-                    );
-                    let h1 = handle.clone();
-                    let public_fut = axum_server::bind_rustls(public_addr.parse()?, config)
-                        .handle(h1)
-                        .serve(public_app.into_make_service());
-                    let h2 = handle.clone();
-                    let internal_fut = axum_server::bind_rustls(internal_addr.parse()?, config2)
-                        .handle(h2)
-                        .serve(internal_app.into_make_service());
-                    tokio::try_join!(public_fut, internal_fut)?;
-                } else {
-                    println!(
-                        "RekhaDB node {node_id} public on {public_addr}, internal on {internal_addr}"
-                    );
-                    let pub_listener = tokio::net::TcpListener::bind(&public_addr).await?;
-                    let int_listener = tokio::net::TcpListener::bind(&internal_addr).await?;
-                    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-                    tokio::spawn(async move {
-                        shutdown_signal().await;
-                        let _ = shutdown_tx.send(true);
-                    });
-                    let pub_serve = axum::serve(pub_listener, public_app)
-                        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
-                    let int_serve = axum::serve(int_listener, internal_app)
-                        .with_graceful_shutdown(wait_for_shutdown(shutdown_rx));
-                    tokio::try_join!(pub_serve, int_serve)?;
-                }
-            } else {
-                let app = router(state);
-                let addr = format!("{host}:{port}");
-                if let (Some(cert), Some(key)) = (&tls_cert, &tls_key) {
-                    let config =
-                        axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key).await?;
-                    println!("RekhaDB node {node_id} listening on {addr} (TLS)");
-                    let handle = axum_server::Handle::<std::net::SocketAddr>::new();
-                    let handle_clone = handle.clone();
-                    tokio::spawn(async move {
-                        shutdown_signal().await;
-                        handle_clone.graceful_shutdown(None);
-                    });
-                    axum_server::bind_rustls(addr.parse()?, config)
-                        .handle(handle)
-                        .serve(app.into_make_service())
-                        .await?;
-                } else {
-                    println!("RekhaDB node {node_id} listening on {addr}");
-                    let listener = tokio::net::TcpListener::bind(&addr).await?;
-                    axum::serve(listener, app)
-                        .with_graceful_shutdown(shutdown_signal())
-                        .await?;
-                }
-            }
-
-            // Listeners have drained, so no new writes can arrive. Stopping the
-            // Raft task now persists the log and vote state through its own
-            // storage rather than leaving it to process teardown.
-            if let Err(e) = raft.shutdown().await {
-                eprintln!("raft shutdown: {e}");
-            }
-            if let Some(cluster) = shard_cluster.as_ref() {
-                for shard in cluster.shards() {
-                    if let Some(shard_raft) = cluster.raft(shard)
-                        && let Err(e) = shard_raft.shutdown().await
-                    {
-                        eprintln!("shard {shard} shutdown: {e}");
-                    }
-                }
-            }
-            println!("Node {node_id} stopped");
+        Command::Init { node } => {
+            run_node(node, None).await?;
         }
+
+        Command::Join { adv_address, node } => {
+            run_node(node, Some(adv_address)).await?;
+        }
+
+        Command::Ca { action } => match action {
+            CaAction::Init { out } => {
+                use rcgen::{
+                    BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
+                };
+                let dir = std::path::Path::new(&out);
+                std::fs::create_dir_all(dir)?;
+                let mut params = CertificateParams::new(Vec::<String>::new())?;
+                params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+                // OpenSSL refuses a CA without an explicit key usage extension.
+                params.key_usages = vec![
+                    KeyUsagePurpose::KeyCertSign,
+                    KeyUsagePurpose::CrlSign,
+                    KeyUsagePurpose::DigitalSignature,
+                ];
+                params
+                    .distinguished_name
+                    .push(DnType::CommonName, "rekha cluster CA");
+                let key = KeyPair::generate()?;
+                let cert = params.self_signed(&key)?;
+                let ca_path = dir.join("ca.pem");
+                let key_path = dir.join("ca-key.pem");
+                write_public(&ca_path, &cert.pem())?;
+                write_private(&key_path, &key.serialize_pem())?;
+                println!("CA certificate: {}", ca_path.display());
+                println!("CA private key: {} (keep this offline)", key_path.display());
+            }
+        },
+
+        Command::Cert { action } => match action {
+            CertAction::Issue {
+                ca,
+                ca_key,
+                addr,
+                node_id,
+                out,
+            } => {
+                use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
+                let ca_pem = std::fs::read_to_string(&ca)?;
+                let ca_key_pem = std::fs::read_to_string(&ca_key)?;
+                let ca_params = CertificateParams::from_ca_cert_pem(&ca_pem)?;
+                let issuer_key = KeyPair::from_pem(&ca_key_pem)?;
+                let issuer = ca_params.self_signed(&issuer_key)?;
+
+                let host = host_of(&addr);
+                let mut params = CertificateParams::new(vec![host.to_string()])?;
+                let name = match node_id {
+                    Some(id) => format!("rekha-node-{id}"),
+                    None => format!("rekha-node-{host}"),
+                };
+                params.distinguished_name.push(DnType::CommonName, name);
+                params
+                    .extended_key_usages
+                    .push(ExtendedKeyUsagePurpose::ServerAuth);
+                params
+                    .extended_key_usages
+                    .push(ExtendedKeyUsagePurpose::ClientAuth);
+                // OpenSSL (and therefore the Python `ssl` module used by
+                // chromadb/httpx) rejects a leaf that does not name its
+                // issuer's key identifier, even though rustls accepts it.
+                params.use_authority_key_identifier_extension = true;
+
+                let key = KeyPair::generate()?;
+                let cert = params.signed_by(&key, &issuer, &issuer_key)?;
+
+                let dir = std::path::Path::new(&out);
+                std::fs::create_dir_all(dir)?;
+                let cert_path = dir.join("node.pem");
+                let key_path = dir.join("node-key.pem");
+                write_public(&cert_path, &cert.pem())?;
+                write_private(&key_path, &key.serialize_pem())?;
+                println!("Node certificate: {}", cert_path.display());
+                println!("Node private key: {}", key_path.display());
+                println!("Valid for: {host}");
+            }
+        },
 
         Command::Verify { data_dir, json } => {
             use rekha_engine::verify::{Severity, verify_data_dir};
@@ -1680,45 +1003,55 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_response(resp).await?;
         }
 
-        Command::Repl { collection } => {
-            repl::run_repl(cli.url, collection).await?;
+        Command::Repl {
+            collection,
+            api_key,
+            api_key_file,
+            json,
+            timeout,
+            tls_ca,
+        } => {
+            repl::run_repl(
+                cli.url,
+                repl::ReplOptions {
+                    collection,
+                    api_key,
+                    api_key_file,
+                    json,
+                    timeout,
+                    tls_ca,
+                },
+            )
+            .await?;
         }
 
         Command::Membership { action } => {
-            // Membership lives on the internal listener and drives Raft, so it
-            // is behind the cluster secret like every other internal route. A
-            // command that omitted it would be rejected as unauthenticated on
-            // exactly the deployments where the cluster is configured
-            // correctly.
-            let secret = std::env::var("REKHA_CLUSTER_SECRET").ok();
-            let request = |builder: reqwest::RequestBuilder| match secret.as_deref() {
-                Some(secret) => builder.header("x-rekha-cluster-secret", secret),
-                None => builder,
-            };
+            // Cluster administration is on the public API behind RBAC. The
+            // CLI's default headers carry the API key.
             match action {
                 MembershipAction::List => {
-                    let resp =
-                        request(client.get(format!("{}/internal/cluster/membership", cli.url)))
-                            .send()
-                            .await?;
+                    let resp = client
+                        .get(format!("{}/api/v2/cluster/membership", cli.url))
+                        .send()
+                        .await?;
                     print_response(resp).await?;
                 }
                 MembershipAction::Add { node_id, addr } => {
                     let body = serde_json::json!({ "node_id": node_id, "addr": addr });
-                    let resp =
-                        request(client.post(format!("{}/internal/cluster/add_learner", cli.url)))
-                            .json(&body)
-                            .send()
-                            .await?;
+                    let resp = client
+                        .post(format!("{}/api/v2/cluster/add_learner", cli.url))
+                        .json(&body)
+                        .send()
+                        .await?;
                     print_response(resp).await?;
                 }
                 MembershipAction::Remove { node_id } => {
                     let body = serde_json::json!({ "node_id": node_id });
-                    let resp =
-                        request(client.post(format!("{}/internal/cluster/remove_member", cli.url)))
-                            .json(&body)
-                            .send()
-                            .await?;
+                    let resp = client
+                        .post(format!("{}/api/v2/cluster/remove_member", cli.url))
+                        .json(&body)
+                        .send()
+                        .await?;
                     print_response(resp).await?;
                 }
             }
@@ -1754,8 +1087,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let resp = req_builder.send().await?;
                     print_response(resp).await?;
                 }
-                AuthAction::CreateKey { user_id, label } => {
-                    let body = serde_json::json!({ "name": label });
+                AuthAction::CreateKey {
+                    user_id,
+                    label,
+                    expires_in,
+                } => {
+                    let mut body = serde_json::json!({ "name": label });
+                    if let Some(raw) = expires_in {
+                        let ttl = parse_duration_ms(&raw)?;
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        body["expires_at_ms"] = serde_json::json!(now.saturating_add(ttl));
+                    }
                     req_builder =
                         client.post(format!("{}/api/v2/auth/users/{user_id}/keys", cli.url));
                     if let Some(ref key) = auth_header {
@@ -1767,6 +1112,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 AuthAction::ListKeys { user_id } => {
                     req_builder =
                         client.get(format!("{}/api/v2/auth/users/{user_id}/keys", cli.url));
+                    if let Some(ref key) = auth_header {
+                        req_builder = req_builder.header("x-api-key", key);
+                    }
+                    let resp = req_builder.send().await?;
+                    print_response(resp).await?;
+                }
+                AuthAction::DeleteKey { user_id, hash } => {
+                    req_builder = client.delete(format!(
+                        "{}/api/v2/auth/users/{user_id}/keys/{hash}",
+                        cli.url
+                    ));
                     if let Some(ref key) = auth_header {
                         req_builder = req_builder.header("x-api-key", key);
                     }
@@ -1857,6 +1213,1292 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+async fn run_node(
+    node: NodeOptions,
+    join_seed: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let NodeOptions {
+        data_dir,
+        port,
+        internal_port,
+        node_id,
+        heartbeat_ms,
+        election_min_ms,
+        election_max_ms,
+        tls_ca,
+        tls_cert,
+        tls_key,
+        shards,
+        replication_factor,
+        wal_durability,
+        admin_key_file,
+        bootstrap_key_ttl,
+        bootstrap_key_out,
+        single_node,
+        peers,
+        bootstrap: fixed_bootstrap,
+        log_level,
+        log_filter,
+        log_format,
+    } = node;
+    telemetry::init(telemetry::LogConfig {
+        level: log_level,
+        filter: log_filter,
+        format: log_format,
+    })?;
+    let join = join_seed;
+    // A fixed topology is the hidden test/migration path. The supported flow
+    // starts one node and joins the rest.
+    let fixed_peers = rekha_cluster::parse_peers(&peers)?;
+    let fixed_topology = !fixed_peers.is_empty();
+    if fixed_topology && join.is_some() {
+        return Err("a fixed --peers topology cannot be combined with `join`".into());
+    }
+    let bootstrap = if fixed_topology {
+        fixed_bootstrap
+    } else {
+        join.is_none()
+    };
+
+    // The supported flow always has a separate internal listener. The hidden
+    // fixed-topology path keeps the combined listener when no port is given,
+    // because its peers point at the public ports.
+    let internal_port = if fixed_topology {
+        internal_port
+    } else {
+        Some(internal_port.unwrap_or(9000))
+    };
+
+    // The cluster credential is the node's TLS certificate. The internal
+    // listener requires a client certificate signed by the CA; the peer client
+    // presents this node's certificate and trusts the CA. Without TLS the node
+    // is local-only and binds the internal listener to loopback.
+    let tls = match (&tls_ca, &tls_cert, &tls_key) {
+        (Some(ca), Some(cert), Some(key)) => Some(tls::TlsFiles::load(ca, cert, key)?),
+        (None, None, None) => None,
+        _ => {
+            return Err("--tls-ca, --tls-cert and --tls-key must be supplied together".into());
+        }
+    };
+    let internal_tls = tls.is_some();
+    if internal_tls && internal_port.is_none() {
+        return Err(
+            "TLS requires --internal-port: the internal listener terminates mTLS, and \
+             public clients cannot be asked for a node certificate"
+                .into(),
+        );
+    }
+    let peer_client = tls.as_ref().map(tls::TlsFiles::peer_client).transpose()?;
+    let peer_http = peer_client.clone().unwrap_or_else(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap_or_default()
+    });
+    let bootstrap_ttl = if bootstrap_key_ttl.trim() == "0" {
+        None
+    } else {
+        Some(parse_duration_ms(&bootstrap_key_ttl)?)
+    };
+    let supplied_admin = admin_key_file
+        .as_deref()
+        .map(rekha_auth::bootstrap::read_key_file)
+        .transpose()?;
+    let bootstrap_key_path = bootstrap_key_out
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            rekha_auth::bootstrap::default_key_path(std::path::Path::new(&data_dir))
+        });
+
+    // Without TLS this node is local-only. A remote seed would need an
+    // unauthenticated internal listener, which is refused rather than exposed.
+    if !internal_tls && let Some(seed) = join.as_deref() {
+        let seed = seed.trim().trim_end_matches('/');
+        let seed = seed.split_once("://").map_or(seed, |(_, rest)| rest);
+        let (host, _) = split_host_port(seed);
+        if !is_loopback_host(host) {
+            return Err(format!(
+                "--adv-address {seed} is remote, but this node has no TLS certificates. \
+                 A local-only cluster cannot accept remote members; supply \
+                 --tls-ca/--tls-cert/--tls-key."
+            )
+            .into());
+        }
+    }
+
+    // The address this node advertises to the cluster. Without TLS it is
+    // loopback; with TLS it is the address the OS uses to reach the seed (or
+    // the default route for `init`). `REKHA_ADVERTISE_ADDR` overrides the
+    // detection for multi-homed hosts.
+    let advertised = resolve_advertised(
+        !internal_tls,
+        join.as_deref(),
+        internal_port.unwrap_or(port),
+        internal_tls,
+    )?;
+    let internal_bind_host = if internal_tls { "0.0.0.0" } else { "127.0.0.1" };
+    let internal_loopback = !internal_tls;
+
+    let dir = std::path::Path::new(&data_dir);
+    let placement_path = dir.join(rekha_cluster::PlacementConfig::FILE);
+    let mut first_join = false;
+    let mut joined_nodes: Vec<(u64, String)> = Vec::new();
+    let mut node_id = node_id;
+    if let Some(seed) = join.as_deref() {
+        if !placement_path.exists() {
+            // One command: ask the member to admit us, learn the placement, and
+            // persist both before serving so a restart needs no seed.
+            let seed = with_default_port(seed, 9000);
+            let (assigned, placement, nodes) =
+                join_cluster(&seed, node_id, &advertised, &peer_http, internal_tls).await?;
+            NodeIdentity::open_or_create(dir, assigned)?;
+            placement.save(dir)?;
+            joined_nodes = nodes;
+            node_id = assigned;
+            first_join = true;
+        } else if node_id == 0 {
+            node_id = NodeIdentity::read(dir)?
+                .map(|identity| identity.node_id())
+                .ok_or(
+                    "this data directory has a placement but no node.id; restore it from a backup",
+                )?;
+        }
+    } else if node_id == 0 {
+        // The first node of a new cluster. `--node-id 0` means "assign", and the
+        // only sensible assignment for the creator is 1.
+        node_id = 1;
+    }
+    use std::sync::Arc;
+
+    use rekha_api::{AppState, internal_router, public_router, router};
+    use std::sync::atomic::AtomicBool;
+
+    use rekha_cluster::{
+        ClusterStateMachine, LeaderTracker, NodeIdentity, PeerDirectory, Placement,
+        RaftNetworkFactoryImpl, RedbLogStore, ShardCluster, ShardId,
+    };
+    use rekha_engine::{Engine, EngineConfig};
+    use rekha_storage::{LocalStorage, RedbCatalog};
+
+    // Two listeners on one port fail with an `Address already in use`
+    // after Raft has started, which leaves a half-initialized data
+    // directory and a misleading error. It is a configuration mistake;
+    // refuse it before anything opens.
+    if internal_port == Some(port) {
+        return Err(
+            "--internal-port must differ from --port: the internal listener would \
+                     collide with the public one"
+                .into(),
+        );
+    }
+
+    let wal_dir = std::path::PathBuf::from(&data_dir).join("wal");
+    std::fs::create_dir_all(&wal_dir)?;
+
+    // A node id belongs to a data directory. Refusing on mismatch keeps
+    // a replaced or cloned disk from campaigning under an id another
+    // node already holds.
+    let identity = NodeIdentity::open_or_create(std::path::Path::new(&data_dir), node_id)?;
+    let node_id = identity.node_id();
+
+    // The pepper is optional. Keys are high-entropy, so a stolen
+    // catalog yields hashes that cannot be cracked; the pepper is
+    // defence in depth for deployments that want a secret the data
+    // directory does not contain.
+    let pepper = rekha_core::auth::pepper_from_env();
+    let catalog_path = std::path::PathBuf::from(&data_dir).join("catalog.redb");
+    let catalog = Arc::new(
+        RedbCatalog::open_with_pepper(catalog_path.clone(), pepper.clone()).map_err(|e| {
+            format!(
+                "could not open {}: {e}. This data directory is damaged or was written by \
+                 an incompatible version; use a fresh --data-dir, or restore it from a backup.",
+                catalog_path.display()
+            )
+        })?,
+    );
+    // Authentication and authorization live in their own store. Every
+    // node opens it; only the metadata leader writes through the log.
+    let auth = Arc::new(rekha_auth::AuthService::new(
+        Arc::new(rekha_auth::AuthStore::open(
+            std::path::PathBuf::from(&data_dir).join("auth.redb"),
+        )?),
+        pepper.clone(),
+    ));
+    auth.ensure_builtin_roles()?;
+    // Existing deployments kept their RBAC rows in `catalog.redb`. Move them
+    // into `auth.redb` once, before any authentication happens, so their keys
+    // keep working.
+    if !auth.has_users()? {
+        migrate_catalog_auth(catalog.as_ref(), &auth)?;
+    }
+    let storage = Arc::new(LocalStorage::new(
+        std::path::PathBuf::from(&data_dir).join("objects"),
+    ));
+    // Cluster mode gets its durability from the Raft log, so the engine
+    // must not also append to its own WAL: that would fsync every write
+    // twice. Single-node mode is unchanged. Which mode this is comes
+    // from the placement below, not from a flag: the flag is an input.
+
+    // One address book for the process. It is loaded from disk so a
+    // restart needs no flags, then extended by committed membership
+    // entries. This node's own advertised address is seeded locally
+    // because no one else is guaranteed to have recorded it yet.
+    let peer_dir = if fixed_topology {
+        PeerDirectory::new(&fixed_peers)
+    } else {
+        PeerDirectory::load(std::path::Path::new(&data_dir))?
+    };
+    for (id, addr) in &joined_nodes {
+        peer_dir.insert(*id, addr.clone());
+    }
+    if !single_node {
+        if !peer_dir.contains(node_id) {
+            peer_dir.insert(node_id, advertised.clone());
+        }
+        let _ = peer_dir.save(std::path::Path::new(&data_dir));
+    }
+
+    // Placement is a property of the cluster, not of a start. A fresh
+    // `init` seeds a one-node cluster; a restart reads the persisted
+    // document. A joining node starts with no voters and receives them
+    // from the member it contacts.
+    let seed_voters: Vec<u64> = if fixed_topology {
+        fixed_peers.iter().map(|peer| peer.node_id).collect()
+    } else if join.is_some() {
+        Vec::new()
+    } else if peer_dir.is_empty() {
+        vec![node_id]
+    } else {
+        peer_dir.ids()
+    };
+    let placement = if single_node {
+        None
+    } else {
+        Some(Placement::open(
+            std::path::Path::new(&data_dir),
+            shards,
+            replication_factor,
+            &seed_voters,
+        )?)
+    }
+    .flatten();
+
+    let topology = match (join.as_deref(), placement) {
+        (Some(url), None) => {
+            let placement = fetch_placement(&with_default_port(url, 9000)).await?;
+            placement.save(std::path::Path::new(&data_dir))?;
+            Topology::Joining(std::sync::Arc::new(placement))
+        }
+        // A restart of a node that already joined: the persisted
+        // document is the authority and the seed is not contacted.
+        (Some(_), Some(placement)) => {
+            if first_join {
+                Topology::Joining(std::sync::Arc::new(placement))
+            } else {
+                Topology::Sharded(std::sync::Arc::new(placement))
+            }
+        }
+        (None, Some(placement)) => Topology::Sharded(std::sync::Arc::new(placement)),
+        (None, None) => {
+            if single_node {
+                Topology::Single
+            } else {
+                return Err(
+                    "this data directory has no placement; start it with `rekha init`".into(),
+                );
+            }
+        }
+    };
+    match &topology {
+        Topology::Sharded(placement) => tracing::info!(
+            target: "rekha::node",
+            shards = placement.shard_count(),
+            replication_factor = placement.replication_factor(),
+            voters = ?placement.voters(),
+            "topology"
+        ),
+        Topology::Joining(placement) => tracing::info!(
+            target: "rekha::node",
+            node_id,
+            shards = placement.shard_count(),
+            replication_factor = placement.replication_factor(),
+            voters = ?placement.voters(),
+            "joining as a learner; this node hosts no shards until promoted"
+        ),
+        Topology::Single => tracing::info!(target: "rekha::node", "single-node topology"),
+    }
+
+    // The shards this node replicates, computed once and used for both
+    // the engine's row filter and the consensus groups it runs. A node
+    // that filtered with one set and voted with another would open data
+    // it does not own, or refuse data it does.
+    let hosted_shards: Vec<ShardId> = match &topology {
+        Topology::Sharded(placement) => (0..placement.shard_count())
+            .map(ShardId)
+            .filter(|shard| placement.owns(*shard, node_id))
+            .collect(),
+        // A joining node routes but must not host: whether it is
+        // destined to own a shard is a decision that comes with
+        // promotion, not with reading someone else's placement.
+        Topology::Single | Topology::Joining(_) => Vec::new(),
+    };
+    let config = EngineConfig {
+        // Which catalog rows are this node's data.
+        node_id,
+        scope: topology.engine_scope(&hosted_shards),
+        durability: wal_durability,
+        apply_mode: if topology.is_clustered() {
+            rekha_engine::ApplyMode::Committed
+        } else {
+            rekha_engine::ApplyMode::Durable
+        },
+        ..EngineConfig::default()
+    };
+    if !wal_durability.is_durable() {
+        tracing::warn!(
+            target: "rekha::node",
+            durability = %wal_durability,
+            "relaxed WAL durability can discard acknowledged writes on power loss"
+        );
+    }
+    tracing::info!(target: "rekha::node", durability = %wal_durability, "wal durability");
+    let apply_mode = config.apply_mode;
+    let engine = Arc::new(Engine::open(catalog, storage, &wal_dir, config)?);
+
+    // Built-in roles are materialised from one table on every node, with
+    // ids derived from the role name, so the same role is the same row
+    // everywhere. They are not log entries — which is exactly why the
+    // ids must be deterministic rather than random per node.
+    engine.catalog().ensure_builtin_roles()?;
+    // The server never reads an API key from the environment. If one is
+    // set it is a client credential for the CLI, not a server
+    // bootstrap secret.
+    if std::env::var("REKHA_API_KEY").is_ok() {
+        tracing::warn!(
+            target: "rekha::node",
+            "REKHA_API_KEY is a client-side credential; the server ignores it. \
+             The bootstrap admin key is written to <data-dir>/bootstrap-admin.key."
+        );
+    }
+    // A clustered deployment writes its bootstrap admin through the log
+    // below, once a leader exists. A legacy single-node directory has no
+    // placement, so it cannot propose through a metadata group yet;
+    // create the admin locally. The key is written to a 0600 file, not
+    // printed.
+    if !topology.is_clustered()
+        && let Some(bootstrap) =
+            auth.prepare_bootstrap_admin(supplied_admin.clone(), bootstrap_ttl)?
+    {
+        auth.apply(&bootstrap.command)?;
+        rekha_auth::bootstrap::write_key_file(&bootstrap_key_path, &bootstrap.issued.plaintext)?;
+        tracing::info!(
+            target: "rekha::node",
+            user_id = %bootstrap.issued.user_id,
+            path = %bootstrap_key_path.display(),
+            "bootstrap admin key created"
+        );
+    }
+
+    // Whether this node already holds the cluster's bootstrap
+    // credentials. A fresh cluster starts false and the metadata apply
+    // flips it; a restart, or a node restored from a snapshot with
+    // users, starts true. `/ready` gates on it so a client cannot
+    // authenticate before the role assignment has landed.
+    let bootstrap_ready = Arc::new(AtomicBool::new(auth.has_users()?));
+
+    // Create Raft components.
+    let mut log_store =
+        RedbLogStore::open(std::path::PathBuf::from(&data_dir).join("raft_log.redb"))?;
+    // If this log was previously compacted, the entries that carried
+    // the membership and the applied boundary are gone. Both have to be
+    // restored before Raft starts, or it asks for a prefix that no
+    // longer exists and refuses to start.
+    let purge_watermark = log_store.purge_watermark().await;
+    let mut sm = ClusterStateMachine::new();
+    sm.set_bootstrap_ready_flag(bootstrap_ready.clone());
+    // Replicated RBAC/collection operations are applied by the state
+    // machine, not the HTTP handlers, so it must hold the catalog or
+    // every replicated administrative change silently no-ops.
+    sm.set_catalog(engine.catalog());
+    sm.set_auth(auth.clone());
+    sm.set_engine(engine.clone() as Arc<dyn rekha_cluster::EngineSnapshotProvider>);
+    // The state machine is what learns a new node's address when the
+    // entry commits, so it has to write into the same directory the
+    // network factory reads from.
+    sm.set_addresses(peer_dir.clone());
+    let apply_failure = Arc::new(rekha_cluster::ApplyFailureState::new());
+    sm.set_apply_failure_state(apply_failure.clone());
+    // Where this group's snapshots live. A clustered node must have one:
+    // openraft only asks for a snapshot when a follower is behind the
+    // purged prefix, and a node that cannot answer that has no way to
+    // recover the follower.
+    // Under the engine's storage directory (beside the WALs and
+    // checkpoints), so the archive and the staging area are on the same
+    // filesystem as the data they describe.
+    let snapshot_root = wal_dir.join("snapshots");
+    sm.set_snapshot_store(Arc::new(rekha_cluster::SnapshotStore::open(
+        snapshot_root.join("metadata"),
+        sm.group_label(),
+    )?));
+
+    // Resume from the compaction boundary. Without this, the state
+    // machine reports "applied nothing" and openraft tries to replay
+    // the purged prefix.
+    //
+    // Everything here is gated on an actual purge. On a first start the
+    // log is intact and replay reconstructs all of it; seeding it early
+    // would give the node a voter set before the cluster has been
+    // initialised, which changes election behaviour rather than
+    // recovering it.
+    if let Some(boundary) = purge_watermark {
+        // The maps this machine carries in a snapshot are normally
+        // rebuilt by replaying the log. Those entries are gone, so seed
+        // them from the sources that are durable regardless: the
+        // catalog for placement, the peer list for addresses.
+        sm.seed_nodes(
+            peer_dir
+                .ids()
+                .into_iter()
+                .filter_map(|id| peer_dir.addr(id).map(|addr| (id, addr))),
+        );
+        if let Err(e) = sm.seed_placements(engine.catalog().as_ref()) {
+            // Not fatal: a node that routes by catalog row still serves,
+            // and this only affects what a future snapshot would contain.
+            tracing::warn!(
+                target: "rekha::node",
+                error = %e,
+                "placement could not be rebuilt from the catalog"
+            );
+        }
+        let voters: Vec<u64> = match &topology {
+            Topology::Sharded(placement) | Topology::Joining(placement) => {
+                placement.voters().to_vec()
+            }
+            Topology::Single => vec![node_id],
+        };
+        sm.resume_from(Some(boundary), seeded_membership(voters, Some(boundary)));
+        tracing::info!(
+            target: "rekha::node",
+            boundary = boundary.index,
+            "resuming after log compaction; state before the boundary is in durable storage"
+        );
+    }
+    let network = RaftNetworkFactoryImpl::new(peer_dir.clone()).with_http_client(peer_http.clone());
+    // Election timing is a durability-adjacent decision, so it is
+    // validated rather than trusted. A heartbeat that cannot outpace
+    // the election floor produces a cluster that elects under load for
+    // no reason; a ceiling below the floor is a config error that
+    // openraft would otherwise absorb silently.
+    if election_min_ms <= heartbeat_ms * 2 {
+        return Err(format!(
+            "--election-min-ms ({election_min_ms}) must exceed twice \
+                     --heartbeat-ms ({heartbeat_ms}): heartbeats could not arrive fast \
+                     enough to prevent elections"
+        )
+        .into());
+    }
+    if election_max_ms < election_min_ms {
+        return Err(format!(
+            "--election-max-ms ({election_max_ms}) is below \
+                     --election-min-ms ({election_min_ms})"
+        )
+        .into());
+    }
+
+    // Snapshotting is what purges the Raft log, and purging shortens the
+    // history a node can replay. Two recoveries have to stay possible:
+    //
+    // * a node that **restarts** resumes from the purge watermark, since
+    //   its applied state is in durable storage;
+    // * a node that **fell behind** is repaired by installing a snapshot
+    //   the leader persisted and streams in chunks.
+    //
+    // Both are implemented and tested. The default stays off anyway: with
+    // purge enabled, membership is reconstructed from the placement
+    // document at the watermark, which is sound only while membership is
+    // static — promotion and removal are not implemented yet. An operator
+    // who needs the disk bound back can enable it for a cluster that is
+    // not being resized.
+    let snapshot_every: u64 = match std::env::var("REKHA_SNAPSHOT_EVERY_N_LOGS") {
+        Ok(raw) => raw.trim().parse().map_err(|e| {
+            format!(
+                "REKHA_SNAPSHOT_EVERY_N_LOGS must be a whole number of log entries \
+                         (0 disables snapshotting): {e}"
+            )
+        })?,
+        Err(std::env::VarError::NotPresent) => 0,
+        Err(e) => return Err(format!("REKHA_SNAPSHOT_EVERY_N_LOGS: {e}").into()),
+    };
+    let snapshot_policy = if snapshot_every == 0 {
+        openraft::SnapshotPolicy::Never
+    } else {
+        openraft::SnapshotPolicy::LogsSinceLast(snapshot_every)
+    };
+    match snapshot_policy {
+        openraft::SnapshotPolicy::Never => tracing::info!(
+            target: "rekha::node",
+            "raft snapshots disabled; the log is never purged"
+        ),
+        openraft::SnapshotPolicy::LogsSinceLast(n) => {
+            tracing::info!(
+                target: "rekha::node",
+                every_n_logs = n,
+                keep = n,
+                "raft snapshots enabled; a lagging replica is repaired by a streamed snapshot"
+            );
+            if topology.is_clustered() {
+                tracing::warn!(
+                    target: "rekha::node",
+                    "snapshotting is enabled; membership is reconstructed from the placement \
+                     document after a purge, so keep --shards and the peer list fixed"
+                );
+            }
+        }
+    }
+
+    let raft_config = Arc::new(openraft::Config {
+        heartbeat_interval: heartbeat_ms,
+        election_timeout_min: election_min_ms,
+        election_timeout_max: election_max_ms,
+        replication_lag_threshold: 10000,
+        snapshot_policy,
+        // A snapshot is the one RPC whose cost is a function of corpus
+        // size, and openraft's default is 200 ms. That value is a
+        // sensible bound for a heartbeat and a permanent barrier to
+        // recovery for an archive: a lagging replica would time out on
+        // every attempt, forever. Ten minutes covers a multi-gigabyte
+        // transfer on a slow link; the per-chunk requests still fail
+        // fast if the peer is gone.
+        install_snapshot_timeout: 10 * 60 * 1000,
+        // openraft keeps 1,000 entries *before* a snapshot by default,
+        // so a snapshot alone does not purge anything until the log is
+        // far past the threshold. The same knob bounds that history:
+        // "compact every N, keep N" is one number an operator can reason
+        // about, and a small value lets the purge path be tested without
+        // writing thousands of entries.
+        max_in_snapshot_log_to_keep: snapshot_every.max(1),
+        ..Default::default()
+    });
+
+    let shard_cluster_registry = match &topology {
+        Topology::Sharded(placement) | Topology::Joining(placement) => {
+            Some(Arc::new(ShardCluster::new(placement.clone())))
+        }
+        Topology::Single => None,
+    };
+    if let Some(ref sc) = shard_cluster_registry {
+        sm.set_shards(sc.clone(), std::path::PathBuf::from(&data_dir));
+    }
+
+    let raft = Arc::new(
+        openraft::Raft::<rekha_cluster::RaftTypeConfig>::new(
+            node_id,
+            // Cloned because every shard group below builds its own
+            // `Raft` from the same timing configuration.
+            raft_config.clone(),
+            network,
+            log_store,
+            sm,
+        )
+        .await
+        .map_err(|e| format!("metadata Raft initialization failed: {e}"))?,
+    );
+
+    // Only the bootstrap node initializes. Every other node starts as a
+    // follower with an empty log and waits for a leader to reach it;
+    // letting each node initialize with its own member list is how a
+    // cluster ends up with two disagreeing configurations.
+    //
+    // Single-node mode (no peers) bootstraps itself so the default
+    // `rekha init` still works with no flags. A joining node must not:
+    // it is empty on purpose and waits to be admitted by a cluster that
+    // already exists.
+    let should_bootstrap = bootstrap || !topology.is_clustered();
+    if should_bootstrap {
+        let raft_clone = raft.clone();
+        let members: std::collections::BTreeSet<u64> = peer_dir.ids().into_iter().collect();
+        let members = if members.is_empty() {
+            // Single-node mode with no --peers.
+            std::collections::BTreeSet::from([node_id])
+        } else {
+            members
+        };
+        // Where every member lives, to be written into the log below.
+        let known: Vec<(u64, String)> = peer_dir
+            .ids()
+            .into_iter()
+            .filter_map(|id| peer_dir.addr(id).map(|addr| (id, addr)))
+            .collect();
+        let clustered = topology.is_clustered();
+        let auth_for_bootstrap = auth.clone();
+        tokio::spawn(async move {
+            // initialize() waits for a quorum, which may not be up yet,
+            // so it must not block server startup.
+            match raft_clone.initialize(members).await {
+                Ok(_) => {
+                    tracing::info!(target: "rekha::node", node_id, "cluster initialized");
+                    // The address book has to live in the log, not only
+                    // in each node's flags. A node that joins later
+                    // replays this log with an empty `--peers`, and it
+                    // cannot reach peers it never learned about.
+                    for (member, addr) in known {
+                        let mut attempts = 0;
+                        loop {
+                            let entry = rekha_cluster::ClusterOperation::AddNode {
+                                node_id: member,
+                                addr: addr.clone(),
+                            };
+                            match raft_clone.client_write(entry).await {
+                                Ok(_) => break,
+                                Err(e) if attempts >= 50 => {
+                                    tracing::warn!(
+                                        target: "rekha::node",
+                                        node_id,
+                                        member,
+                                        error = %e,
+                                        "could not record a peer address; a later join will not reach it"
+                                    );
+                                    break;
+                                }
+                                Err(_) => {
+                                    // initialize() returns before this
+                                    // node is guaranteed to be the
+                                    // leader that has to write.
+                                    attempts += 1;
+                                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                }
+                            }
+                        }
+                    }
+                    if clustered {
+                        bootstrap_superadmin_via_log(
+                            &raft_clone,
+                            &auth_for_bootstrap,
+                            &bootstrap_key_path,
+                            supplied_admin.clone(),
+                            bootstrap_ttl,
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("AlreadyInitialized") || msg.contains("leader") {
+                        tracing::info!(target: "rekha::node", node_id, "cluster already initialized");
+                    } else {
+                        tracing::error!(target: "rekha::node", node_id, error = %e, "raft initialization failed");
+                    }
+                }
+            }
+        });
+    } else {
+        tracing::info!(
+            target: "rekha::node",
+            node_id,
+            "not the bootstrap node; waiting for an elected leader"
+        );
+    }
+
+    // The single source of truth for leadership, read from consensus.
+    let tracker = LeaderTracker::spawn(raft.clone(), peer_dir.clone());
+
+    // One Raft per shard this node replicates. A node that is not an
+    // owner has no instance, which makes "this is not my data"
+    // structural rather than a check in a handler.
+    let shard_cluster = match &topology {
+        Topology::Sharded(placement) | Topology::Joining(placement) => {
+            let placement = placement.clone();
+            let log_dir = std::path::PathBuf::from(&data_dir).join("raft_log");
+            std::fs::create_dir_all(&log_dir)?;
+            let cluster = shard_cluster_registry
+                .clone()
+                .ok_or("shard cluster registry missing")?;
+            for shard in &hosted_shards {
+                let index = shard.0;
+                let mut log_store =
+                    RedbLogStore::open(log_dir.join(format!("shard-{index}.redb")))?;
+                // A restart has this group's entries on disk. `initialize()` is
+                // only for a brand-new group, so read the persisted state
+                // before the Raft core starts and uses it.
+                let persisted_log = log_store.get_log_state().await?;
+                let has_log = persisted_log.last_log_id.is_some()
+                    || persisted_log.last_purged_log_id.is_some();
+                let purge_watermark = log_store.purge_watermark().await;
+                let mut shard_sm = ClusterStateMachine::for_shard(node_id, *shard);
+                shard_sm.set_catalog(engine.catalog());
+                shard_sm
+                    .set_engine(engine.clone() as Arc<dyn rekha_cluster::EngineSnapshotProvider>);
+                shard_sm.set_apply_failure_state(apply_failure.clone());
+                let snapshot_root = wal_dir.join("snapshots");
+                shard_sm.set_snapshot_store(Arc::new(rekha_cluster::SnapshotStore::open(
+                    snapshot_root.join(format!("shard-{index}")),
+                    shard_sm.group_label(),
+                )?));
+                // Same resume logic as the metadata group, and gated the
+                // same way: only a purged log needs its membership and
+                // placement reconstructed rather than replayed.
+                if let Some(boundary) = purge_watermark {
+                    shard_sm.seed_nodes(
+                        peer_dir
+                            .ids()
+                            .into_iter()
+                            .filter_map(|id| peer_dir.addr(id).map(|addr| (id, addr))),
+                    );
+                    if let Err(e) = shard_sm.seed_placements(engine.catalog().as_ref()) {
+                        tracing::warn!(
+                            target: "rekha::shard",
+                            shard = index,
+                            error = %e,
+                            "placement could not be rebuilt from the catalog"
+                        );
+                    }
+                    shard_sm.resume_from(
+                        Some(boundary),
+                        seeded_membership(placement.owners(*shard).iter().copied(), Some(boundary)),
+                    );
+                }
+                let network = RaftNetworkFactoryImpl::new(peer_dir.clone())
+                    .with_http_client(peer_http.clone())
+                    .with_group(ShardCluster::group_id(*shard));
+                let shard_raft = Arc::new(
+                    openraft::Raft::<rekha_cluster::RaftTypeConfig>::new(
+                        node_id,
+                        raft_config.clone(),
+                        network,
+                        log_store,
+                        shard_sm,
+                    )
+                    .await
+                    .map_err(|e| format!("shard {shard} Raft initialization failed: {e}"))?,
+                );
+
+                // Exactly one node initializes a group: its first owner. Every
+                // other owner starts uninitialized and is reached by the
+                // leader's append-entries once the group exists.
+                //
+                // A restart already has this group's entries on disk.
+                // `initialize()` is only for a brand-new group; openraft
+                // refuses it on a non-empty log, and retrying that refusal
+                // forever turns a normal restart into a startup stall.
+                let owners = placement.owners(*shard);
+                if owners.first() == Some(&node_id) && !has_log {
+                    let raft = shard_raft.clone();
+                    let members: std::collections::BTreeSet<u64> = owners.iter().copied().collect();
+                    tokio::spawn(async move {
+                        // initialize() waits for a quorum, and the other
+                        // owners may not be listening yet, so this cannot
+                        // block startup. A group that is never
+                        // initialized holds no data and never will, which
+                        // is why it retries rather than giving up.
+                        let mut attempts = 0u32;
+                        loop {
+                            match raft.initialize(members.clone()).await {
+                                Ok(()) => break,
+                                Err(e) if terminal_init_error(&e.to_string()) => {
+                                    tracing::warn!(
+                                        target: "rekha::shard",
+                                        shard = index,
+                                        error = %e,
+                                        "shard group initialization stopped"
+                                    );
+                                    break;
+                                }
+                                Err(e) => {
+                                    attempts += 1;
+                                    if attempts == 1 || attempts.is_multiple_of(120) {
+                                        tracing::warn!(
+                                            target: "rekha::shard",
+                                            shard = index,
+                                            attempt = attempts,
+                                            error = %e,
+                                            "shard group initialization pending; retrying"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            target: "rekha::shard",
+                                            shard = index,
+                                            attempt = attempts,
+                                            error = %e,
+                                            "shard group initialization pending"
+                                        );
+                                    }
+                                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                                }
+                            }
+                        }
+                    });
+                }
+                cluster.insert(*shard, shard_raft);
+            }
+            let hosted = cluster.shards();
+            tracing::info!(
+                target: "rekha::node",
+                hosted = hosted.len(),
+                shards = placement.shard_count(),
+                ?hosted,
+                "shard groups ready"
+            );
+            Some(cluster)
+        }
+        Topology::Single => None,
+    };
+
+    // No shared server credential. Authentication is RBAC keys only.
+    let api_key = None;
+    if !auth.has_users().unwrap_or(false) {
+        tracing::warn!(
+            target: "rekha::node",
+            "the auth store has no users yet; requests are unauthenticated until the bootstrap admin key is applied"
+        );
+    }
+    // The data path and the engine's durability model must agree. If
+    // they do not, writes are acknowledged by one half and refused by
+    // the other, which reads to a client as success and to a reader as
+    // an empty collection.
+    let data_via_log = topology.is_clustered();
+    let engine_is_committed = apply_mode == rekha_engine::ApplyMode::Committed;
+    if data_via_log != engine_is_committed {
+        return Err(format!(
+            "inconsistent write path: data_via_log={data_via_log} but the engine is \
+                     configured with apply_mode={:?}. Clustered deployments must use \
+                     ApplyMode::Committed; single-node must use ApplyMode::Durable",
+            apply_mode
+        )
+        .into());
+    }
+    tracing::info!(
+        target: "rekha::node",
+        clustered = data_via_log,
+        write_path = if data_via_log { "raft-log" } else { "local-wal" },
+        "write path"
+    );
+
+    let state = AppState::new(
+        engine.clone(),
+        Some(raft.clone()),
+        rekha_api::ServerConfig {
+            tenant: "default_tenant".into(),
+            database: "default_database".into(),
+            api_key,
+            pepper,
+            allow_open_mode: false,
+        },
+    )
+    .with_auth(auth.clone())
+    .with_internal_tls(internal_tls)
+    .with_internal_loopback(internal_loopback)
+    .with_http_client(peer_http.clone())
+    .with_peer_directory(peer_dir.clone())
+    .with_leader_tracker(tracker.clone())
+    .with_apply_failure_state(apply_failure.clone())
+    .with_bootstrap_ready_flag(bootstrap_ready.clone())
+    .with_data_via_log(topology.is_clustered())
+    .with_node_id(node_id)
+    .with_raft_config(raft_config.clone());
+    let state = match shard_cluster.clone() {
+        Some(cluster) => state.with_shards(cluster),
+        None => state,
+    };
+    let state = Arc::new(state);
+    spawn_lifecycle_logger(raft.clone(), node_id);
+
+    if let Some(ref sc) = shard_cluster {
+        rekha_cluster::rebalancer::spawn_auto_rebalancer(
+            node_id,
+            raft.clone(),
+            sc.clone(),
+            peer_dir.clone(),
+            peer_http.clone(),
+        );
+    }
+
+    // Data reaches this node as committed log entries, so there is no
+    // replication loop to run. What remains is housekeeping: a
+    // checkpoint is no longer durability in cluster mode — the log is —
+    // so it moves off the write path entirely and runs here instead.
+    // That removes the checkpoint from the write tail, which is what
+    // made p99 four hundred milliseconds while p50 was twenty.
+    if topology.is_clustered() {
+        let engine_clone = engine.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let engine = engine_clone.clone();
+                match tokio::task::spawn_blocking(move || engine.checkpoint_if_due()).await {
+                    Ok(Ok(0)) => {}
+                    Ok(Ok(n)) => {
+                        tracing::debug!(target: "rekha::node", collections = n, "checkpoint written")
+                    }
+                    Ok(Err(e)) => tracing::warn!(
+                        target: "rekha::node",
+                        error = %e,
+                        "background checkpoint failed; the WAL tail is retained"
+                    ),
+                    Err(e) => tracing::warn!(
+                        target: "rekha::node",
+                        error = %e,
+                        "background checkpoint task failed"
+                    ),
+                }
+            }
+        });
+    }
+
+    if !peer_dir.is_empty() {
+        tracing::debug!(target: "rekha::node", peers = ?peer_dir.to_vec(), "peer directory");
+    }
+
+    // Initialize the metrics exporter if configured.
+    //
+    // Loopback only. The exporter's own listener cannot authenticate a
+    // scrape, and this endpoint reports cluster topology (term, applied
+    // index, quorum age) that a caller should not have to guess access
+    // to. An operator scraping from another pod uses a sidecar, a
+    // service mesh, or the pod network namespace; there is deliberately
+    // no flag that puts an unauthenticated endpoint on every interface.
+    if let Ok(metrics_port) = std::env::var("REKHA_METRICS_PORT") {
+        let port: u16 = metrics_port.parse().map_err(|_| {
+            format!("REKHA_METRICS_PORT must be a valid port, got `{metrics_port}`")
+        })?;
+        let host_str =
+            std::env::var("REKHA_METRICS_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let parsed: std::net::IpAddr = host_str
+            .parse()
+            .map_err(|_| format!("REKHA_METRICS_HOST must be an IP address, got `{host_str}`"))?;
+        let allow_unauthenticated = std::env::var("REKHA_ALLOW_UNAUTHENTICATED_METRICS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !parsed.is_loopback() && !allow_unauthenticated {
+            return Err(format!(
+                "REKHA_METRICS_HOST=`{host_str}` is not a loopback address, and the \
+                         metrics listener cannot authenticate scrapes. Bind 127.0.0.1 and \
+                         scrape through a sidecar or reverse proxy instead."
+            )
+            .into());
+        }
+        let metrics_addr = std::net::SocketAddr::new(parsed, port);
+        metrics_exporter_prometheus::PrometheusBuilder::new()
+            .with_http_listener(metrics_addr)
+            .install()?;
+        tracing::info!(target: "rekha::node", addr = %metrics_addr, "metrics exporter listening");
+    }
+
+    // After the exporter is installed: readings taken before then are
+    // dropped, and a gauge that is never set afterwards never registers
+    // with the recorder at all.
+    spawn_raft_metrics(raft.clone());
+    if let Some(ref sc) = shard_cluster {
+        spawn_shard_raft_metrics(sc.clone());
+    }
+    spawn_raft_log_size_metrics(std::path::PathBuf::from(&data_dir));
+
+    // If --internal-port is set, run separate listeners for public and
+    // internal routes. Otherwise use a single combined router.
+    if let Some(internal_port) = internal_port {
+        let public_app = public_router(state.clone());
+        let internal_app = internal_router(state.clone());
+        let public_addr = format!("0.0.0.0:{port}");
+        let internal_addr = format!("{internal_bind_host}:{internal_port}");
+
+        if let Some(tls) = &tls {
+            // Public: server authentication only. Internal: require a
+            // client certificate signed by the cluster CA.
+            let public_config =
+                axum_server::tls_rustls::RustlsConfig::from_config(tls.server_config(false)?);
+            let internal_config =
+                axum_server::tls_rustls::RustlsConfig::from_config(tls.server_config(true)?);
+            let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+            let handle_clone = handle.clone();
+            let handle2 = handle.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                handle_clone.graceful_shutdown(None);
+                handle2.graceful_shutdown(None);
+            });
+            tracing::info!(
+                target: "rekha::node",
+                node_id,
+                public_addr = %public_addr,
+                internal_addr = %internal_addr,
+                tls = true,
+                "listening"
+            );
+            let h1 = handle.clone();
+            let public_fut = axum_server::bind_rustls(public_addr.parse()?, public_config)
+                .handle(h1)
+                .serve(public_app.into_make_service());
+            let h2 = handle.clone();
+            let internal_fut = axum_server::bind_rustls(internal_addr.parse()?, internal_config)
+                .handle(h2)
+                .serve(internal_app.into_make_service());
+            tokio::try_join!(public_fut, internal_fut)?;
+        } else {
+            tracing::info!(
+                target: "rekha::node",
+                node_id,
+                public_addr = %public_addr,
+                internal_addr = %internal_addr,
+                tls = false,
+                "listening"
+            );
+            let pub_listener = tokio::net::TcpListener::bind(&public_addr).await?;
+            let int_listener = tokio::net::TcpListener::bind(&internal_addr).await?;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+            });
+            let pub_serve = axum::serve(pub_listener, public_app)
+                .with_graceful_shutdown(wait_for_shutdown(shutdown_rx.clone()));
+            let int_serve = axum::serve(int_listener, internal_app)
+                .with_graceful_shutdown(wait_for_shutdown(shutdown_rx));
+            tokio::try_join!(pub_serve, int_serve)?;
+        }
+    } else {
+        let app = router(state);
+        // A combined listener carries internal routes, so it is only reachable
+        // in local-only mode; bind it to loopback rather than every interface.
+        let addr = format!("127.0.0.1:{port}");
+        if let Some(tls) = &tls {
+            let config =
+                axum_server::tls_rustls::RustlsConfig::from_config(tls.server_config(false)?);
+            tracing::info!(
+                target: "rekha::node",
+                node_id,
+                addr = %addr,
+                tls = true,
+                "listening"
+            );
+            let handle = axum_server::Handle::<std::net::SocketAddr>::new();
+            let handle_clone = handle.clone();
+            tokio::spawn(async move {
+                shutdown_signal().await;
+                handle_clone.graceful_shutdown(None);
+            });
+            axum_server::bind_rustls(addr.parse()?, config)
+                .handle(handle)
+                .serve(app.into_make_service())
+                .await?;
+        } else {
+            tracing::info!(
+                target: "rekha::node",
+                node_id,
+                addr = %addr,
+                tls = false,
+                "listening"
+            );
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
+        }
+    }
+
+    // Listeners have drained, so no new writes can arrive. Stopping the
+    // Raft task now persists the log and vote state through its own
+    // storage rather than leaving it to process teardown.
+    if let Err(e) = raft.shutdown().await {
+        tracing::warn!(target: "rekha::node", error = %e, "raft shutdown failed");
+    }
+    if let Some(cluster) = shard_cluster.as_ref() {
+        for shard in cluster.shards() {
+            if let Some(shard_raft) = cluster.raft(shard)
+                && let Err(e) = shard_raft.shutdown().await
+            {
+                tracing::warn!(target: "rekha::shard", shard = shard.0, error = %e, "shard shutdown failed");
+            }
+        }
+    }
+    tracing::info!(target: "rekha::node", node_id, "stopped");
+
+    Ok(())
+}
+
+/// Parse `30m`, `24h`, or `90d` into milliseconds.
+fn parse_duration_ms(raw: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let raw = raw.trim();
+    let (value, unit) = raw.split_at(raw.len().saturating_sub(1));
+    let n: u64 = value
+        .parse()
+        .map_err(|_| format!("invalid duration `{raw}`: expected a number and s/m/h/d"))?;
+    let multiplier = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(format!("invalid duration `{raw}`: use s, m, h or d").into()),
+    };
+    Ok(n.saturating_mul(multiplier))
+}
+
+/// Initialization errors that will not become success on a retry.
+fn terminal_init_error(message: &str) -> bool {
+    message.contains("AlreadyInitialized") || message.contains("not allowed to initialize")
+}
+
+/// Strip a port from `host:port`, including bracketed IPv6.
+fn host_of(addr: &str) -> &str {
+    if let Some(rest) = addr.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    if addr.matches(':').count() == 1 {
+        return addr.split(':').next().unwrap_or(addr);
+    }
+    addr
+}
+
+/// True when `host` names this machine's loopback interface.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim().trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Split `host:port` (including bracketed IPv6) into a host and optional port.
+fn split_host_port(addr: &str) -> (&str, Option<u16>) {
+    let addr = addr.trim();
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (host, port);
+    }
+    if let Some((host, port)) = addr.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port.parse()
+    {
+        return (host, Some(port));
+    }
+    (addr, None)
+}
+
+/// Add `default_port` to an address that does not name one, preserving a scheme.
+fn with_default_port(addr: &str, default_port: u16) -> String {
+    let trimmed = addr.trim().trim_end_matches('/');
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, trimmed),
+    };
+    let (host, port) = split_host_port(rest);
+    let port = port.unwrap_or(default_port);
+    let rendered = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    match scheme {
+        Some(scheme) => format!("{scheme}://{rendered}"),
+        None => rendered,
+    }
+}
+
+/// The local address the OS would use to reach `target`, without sending a
+/// packet. `None` for `target` asks the default route.
+fn detect_local_ip(target: Option<&str>) -> Option<std::net::IpAddr> {
+    use std::net::{ToSocketAddrs, UdpSocket};
+    let (host, port) = match target {
+        Some(addr) => {
+            let addr = addr.trim().trim_end_matches('/');
+            let addr = addr.split_once("://").map_or(addr, |(_, rest)| rest);
+            let (host, port) = split_host_port(addr);
+            (host.to_string(), port.unwrap_or(9000))
+        }
+        None => ("8.8.8.8".to_string(), 53),
+    };
+    let addrs = (host.as_str(), port).to_socket_addrs().ok()?;
+    for addr in addrs {
+        let bind = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let Ok(socket) = UdpSocket::bind(bind) else {
+            continue;
+        };
+        if socket.connect(addr).is_ok()
+            && let Ok(local) = socket.local_addr()
+            && !local.ip().is_unspecified()
+        {
+            return Some(local.ip());
+        }
+    }
+    None
+}
+
+/// The address this node advertises to peers.
+///
+/// Local-only nodes advertise loopback. TLS nodes advertise the address the OS
+/// uses to reach the seed (or the default route for `init`). The
+/// `REKHA_ADVERTISE_ADDR` environment variable overrides detection for a
+/// multi-homed host, and may include a port.
+fn resolve_advertised(
+    loopback_only: bool,
+    seed: Option<&str>,
+    default_port: u16,
+    tls: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let (host, port) = if let Ok(value) = std::env::var("REKHA_ADVERTISE_ADDR") {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("REKHA_ADVERTISE_ADDR is empty".into());
+        }
+        let (host, port) = split_host_port(value);
+        let host = host.trim().trim_matches(['[', ']']).to_string();
+        if host.is_empty() {
+            return Err("REKHA_ADVERTISE_ADDR has no host".into());
+        }
+        if loopback_only && !is_loopback_host(&host) {
+            return Err(format!(
+                "REKHA_ADVERTISE_ADDR={host} is not loopback, but this node has no TLS \
+                 certificates. A non-loopback internal listener would be unauthenticated; \
+                 configure --tls-ca/--tls-cert/--tls-key for a multi-host cluster."
+            )
+            .into());
+        }
+        (host, port.unwrap_or(default_port))
+    } else if loopback_only {
+        ("127.0.0.1".to_string(), default_port)
+    } else {
+        let ip = detect_local_ip(seed).ok_or(
+            "could not determine this node's reachable address; set REKHA_ADVERTISE_ADDR \
+             to the address peers should use",
+        )?;
+        (ip.to_string(), default_port)
+    };
+
+    let host_port = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(if tls {
+        format!("https://{host_port}")
+    } else {
+        host_port
+    })
+}
+
+fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()
+}
+
+fn write_public(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    std::fs::write(path, contents)
+}
+
 async fn print_response(resp: reqwest::Response) -> Result<(), Box<dyn std::error::Error>> {
     let status = resp.status();
     let body = resp.text().await?;
@@ -1871,67 +2513,189 @@ async fn print_response(resp: reqwest::Response) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// Publish the consensus view as Prometheus gauges.
+/// Copy RBAC rows from the collection catalog into the dedicated auth store.
 ///
-/// Without this the cluster is unobservable: `/ready` reports the same numbers
-/// but nothing scrapes it, so there is no history of who led, when terms
-/// changed, whether applies were keeping up, or how far behind a replica was.
-/// Those are the signals an election problem shows up in first.
-/// Create the bootstrap superadmin as a log entry, once this node leads.
+/// This is the one-time migration for a data directory created before
+/// `rekha-auth` existed. It is best-effort: a row that already exists is the
+/// normal case and is ignored.
+fn migrate_catalog_auth(
+    catalog: &rekha_storage::RedbCatalog,
+    auth: &rekha_auth::AuthService,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use rekha_auth::AuthCommand;
+    use rekha_storage::Catalog;
+
+    let roles = catalog.list_roles()?;
+    for role in &roles {
+        let _ = auth.apply(&AuthCommand::CreateRole { role: role.clone() });
+        if let Ok(perms) = catalog.get_role_permissions(&role.id) {
+            for permission in perms {
+                let _ = auth.apply(&AuthCommand::AddPermission {
+                    role_id: role.id.clone(),
+                    permission,
+                });
+            }
+        }
+    }
+
+    for user in catalog.list_users()? {
+        let _ = auth.apply(&AuthCommand::CreateUser { user: user.clone() });
+        if let Ok(keys) = catalog.list_user_keys(&user.id) {
+            for key in keys {
+                let _ = auth.apply(&AuthCommand::CreateKey {
+                    user_id: user.id.clone(),
+                    key,
+                });
+            }
+        }
+    }
+
+    for assignment in catalog.list_assignments()? {
+        let _ = auth.apply(&AuthCommand::AssignRole { assignment });
+    }
+    Ok(())
+}
+
+/// Create the bootstrap admin as a log entry, once this node leads.
 ///
-/// Every node has to end up with the same `admin` row and the same key hash. A
-/// row written locally on each node gives every node a different user id and,
-/// without `REKHA_API_KEY`, a different key — and the key printed by one node
-/// then authenticates only against that node, which is the failure this
-/// replaces.
+/// The key is generated here and written to `<data-dir>/bootstrap-admin.key`
+/// with mode `0600`; it is never printed and never read from the environment.
+/// The file is written before the log entry is proposed, so a crash after the
+/// commit cannot lose the only copy of the credential.
 async fn bootstrap_superadmin_via_log(
     raft: &std::sync::Arc<openraft::Raft<rekha_cluster::RaftTypeConfig>>,
-    catalog: &rekha_storage::RedbCatalog,
-    env_key: Option<String>,
+    auth: &rekha_auth::AuthService,
+    key_path: &std::path::Path,
+    supplied_key: Option<String>,
+    ttl_ms: Option<u64>,
 ) {
-    let pending = match catalog.pending_superadmin(env_key) {
-        Ok(Some(pending)) => pending,
-        // A store that already has a user is not fresh. A read that failed is
-        // reported instead of guessed at, and the next restart retries it.
+    let bootstrap = match auth.prepare_bootstrap_admin(supplied_key, ttl_ms) {
+        Ok(Some(bootstrap)) => bootstrap,
+        // A store that already has a user is not fresh.
         Ok(None) => return,
         Err(e) => {
-            eprintln!(
-                "BOOTSTRAP: could not read the catalog to decide whether a superadmin is \
-                 needed: {e}"
+            tracing::error!(
+                target: "rekha::node",
+                error = %e,
+                "could not prepare the bootstrap admin"
             );
             return;
         }
     };
-    let user_id = pending.user.id.clone();
-    let role_id = rekha_core::auth::builtin_role_id(rekha_core::auth::ROLE_SUPERADMIN);
-    // A background task, so waiting is cheap. The bound exists to report a
-    // cluster that never elects, not to time out a slow election: 50 attempts
-    // (10s) was measurably too short under a loaded test run, and the failure it
-    // produced was "the cluster has no users" rather than "the election never
-    // finished".
+    if let Err(e) = rekha_auth::bootstrap::write_key_file(key_path, &bootstrap.issued.plaintext) {
+        tracing::error!(
+            target: "rekha::node",
+            path = %key_path.display(),
+            error = %e,
+            "could not write the bootstrap admin key"
+        );
+        return;
+    }
+    let user_id = bootstrap.issued.user_id.clone();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
-        // One entry: user, key and role. See `BootstrapSuperadmin`.
-        let op = rekha_cluster::ClusterOperation::BootstrapSuperadmin {
-            user: pending.user.clone(),
-            key_hash: pending.key_hash,
-            key_label: "bootstrap".to_string(),
-            role_id: role_id.clone(),
-        };
+        let op = rekha_cluster::ClusterOperation::Auth(bootstrap.command.clone());
         if raft.client_write(op).await.is_ok() {
-            println!(
-                "BOOTSTRAP: created superadmin {user_id} in the log; the REKHA_API_KEY from the \
-                 environment authenticates against every node"
+            tracing::info!(
+                target: "rekha::node",
+                user_id = %user_id,
+                path = %key_path.display(),
+                "bootstrap admin key created; create your own key, then delete this one"
             );
             return;
         }
-        // initialize() returns before this node is guaranteed to be the leader.
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    eprintln!(
-        "BOOTSTRAP: could not create the superadmin in the log; the metadata group never \
-         accepted the write. The cluster serves with an empty user list until one exists."
+    tracing::error!(
+        target: "rekha::node",
+        path = %key_path.display(),
+        "could not create the bootstrap superadmin in the log; the key is not yet valid"
     );
+}
+
+/// Emit one event when the metadata leader or voter set changes.
+///
+/// Raft's own INFO stream logs every internal state transition, which is why
+/// the default filter keeps it at `warn`. These are the transitions an operator
+/// actually pages on, written once each instead of once per tick.
+fn spawn_lifecycle_logger(
+    raft: std::sync::Arc<openraft::Raft<rekha_cluster::RaftTypeConfig>>,
+    node_id: u64,
+) {
+    tokio::spawn(async move {
+        let mut metrics = raft.metrics();
+        let mut last_observation: Option<(Option<u64>, u64)> = None;
+        let mut last_voters: Vec<u64> = Vec::new();
+        loop {
+            let observed = metrics.borrow_and_update().clone();
+            let observation = (observed.current_leader, observed.current_term);
+            if last_observation != Some(observation) {
+                match observed.current_leader {
+                    Some(leader) => {
+                        let had_leader = last_observation
+                            .and_then(|(previous, _)| previous)
+                            .is_some();
+                        if had_leader {
+                            tracing::info!(
+                                target: "rekha::node",
+                                node_id,
+                                leader_id = leader,
+                                term = observed.current_term,
+                                role = ?observed.state,
+                                "leader changed"
+                            );
+                        } else {
+                            tracing::info!(
+                                target: "rekha::node",
+                                node_id,
+                                leader_id = leader,
+                                term = observed.current_term,
+                                role = ?observed.state,
+                                "leader elected"
+                            );
+                        }
+                    }
+                    None if last_observation
+                        .and_then(|(previous, _)| previous)
+                        .is_some() =>
+                    {
+                        tracing::warn!(
+                            target: "rekha::node",
+                            node_id,
+                            term = observed.current_term,
+                            "leader lost; waiting for quorum"
+                        );
+                    }
+                    None => tracing::info!(
+                        target: "rekha::node",
+                        node_id,
+                        term = observed.current_term,
+                        "waiting for a leader"
+                    ),
+                }
+                last_observation = Some(observation);
+            }
+
+            let voters: Vec<u64> = observed
+                .membership_config
+                .membership()
+                .voter_ids()
+                .collect();
+            if voters != last_voters {
+                tracing::info!(
+                    target: "rekha::node",
+                    node_id,
+                    ?voters,
+                    "cluster voters changed"
+                );
+                last_voters = voters;
+            }
+
+            if metrics.changed().await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn spawn_raft_metrics(raft: std::sync::Arc<openraft::Raft<rekha_cluster::RaftTypeConfig>>) {
@@ -1982,11 +2746,23 @@ fn spawn_raft_metrics(raft: std::sync::Arc<openraft::Raft<rekha_cluster::RaftTyp
 
 fn spawn_shard_raft_metrics(shards: std::sync::Arc<rekha_cluster::ShardCluster>) {
     tokio::spawn(async move {
+        let mut last_leaders: std::collections::HashMap<u32, Option<u64>> =
+            std::collections::HashMap::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             for shard in shards.shards() {
                 if let Some(raft) = shards.raft(shard) {
                     let m = raft.metrics().borrow().clone();
+                    if last_leaders.get(&shard.0) != Some(&m.current_leader) {
+                        tracing::debug!(
+                            target: "rekha::shard",
+                            shard = shard.0,
+                            leader_id = ?m.current_leader,
+                            term = m.current_term,
+                            "shard leader changed"
+                        );
+                        last_leaders.insert(shard.0, m.current_leader);
+                    }
                     let last_log = m.last_log_index.unwrap_or(0);
                     let applied = m.last_applied.map(|id| id.index).unwrap_or(0);
                     let group_label = format!("shard-{}", shard.0);
@@ -2070,8 +2846,10 @@ async fn shutdown_signal() {
                 }
             }
             Err(e) => {
-                eprintln!(
-                    "WARN: could not install a SIGTERM handler ({e}); stopping on SIGINT only"
+                tracing::warn!(
+                    target: "rekha::node",
+                    error = %e,
+                    "could not install a SIGTERM handler; stopping on SIGINT only"
                 );
                 tokio::signal::ctrl_c().await.ok();
             }
@@ -2081,7 +2859,7 @@ async fn shutdown_signal() {
     {
         tokio::signal::ctrl_c().await.ok();
     }
-    println!("Shutting down...");
+    tracing::info!(target: "rekha::node", "shutdown signal received");
 }
 
 /// Resolve once `rx` reports shutdown.

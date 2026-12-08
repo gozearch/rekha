@@ -253,6 +253,12 @@ pub(crate) async fn shard_ensure_started(
         return Err(StatusCode::NOT_FOUND);
     };
     if shards.hosts(shard) {
+        // Idempotent repair for a node that started as a learner before this
+        // group was added: the group exists, but the engine's live scope may
+        // still be empty. Allow it here, then materialize any collection the
+        // group already holds.
+        state.engine.allow_shard(shard);
+        let _ = state.engine.materialize_shard(shard);
         return Ok(StatusCode::OK);
     }
 
@@ -271,7 +277,7 @@ pub(crate) async fn shard_ensure_started(
         let mut shard_sm = rekha_cluster::ClusterStateMachine::for_shard(node_id, shard);
         shard_sm.set_catalog(state.engine.catalog());
         shard_sm.set_engine(state.engine.clone() as Arc<dyn rekha_cluster::EngineSnapshotProvider>);
-        shard_sm.set_apply_failure_flag(state.apply_failure.clone());
+        shard_sm.set_apply_failure_state(state.apply_failure.clone());
         let snapshot_root = wal_dir.join("snapshots");
         if let Ok(store) = rekha_cluster::SnapshotStore::open(
             snapshot_root.join(format!("shard-{}", shard.0)),
@@ -300,8 +306,7 @@ pub(crate) async fn shard_ensure_started(
         }
 
         let network = rekha_cluster::RaftNetworkFactoryImpl::new(state.peers.clone())
-            .with_group(rekha_cluster::ShardCluster::group_id(shard))
-            .with_cluster_secret(state.cluster_secret.clone());
+            .with_group(rekha_cluster::ShardCluster::group_id(shard));
 
         let shard_raft = match openraft::Raft::<rekha_cluster::RaftTypeConfig>::new(
             node_id,
@@ -317,10 +322,15 @@ pub(crate) async fn shard_ensure_started(
         };
 
         shards.insert(shard, shard_raft);
+        // The engine may have started as a joining learner with an empty shard
+        // scope. This group is now this node's data; widen the scope before
+        // materializing so a local write can open it.
+        state.engine.allow_shard(shard);
         let _ = state.engine.materialize_shard(shard);
         return Ok(StatusCode::OK);
     }
 
+    state.engine.allow_shard(shard);
     let _ = state.engine.materialize_shard(shard);
     Ok(StatusCode::OK)
 }
@@ -330,10 +340,18 @@ pub(crate) async fn shard_drop(
     axum::extract::Path(shard_num): axum::extract::Path<u32>,
 ) -> Result<StatusCode, StatusCode> {
     let shard = rekha_cluster::ShardId(shard_num);
-    if let Some(shards) = state.shards.as_ref()
-        && let Some(raft) = shards.remove(shard)
-    {
-        let _ = raft.shutdown().await;
+    // Stop this engine from opening data for a group that is about to be
+    // removed. A concurrent write must see "not replicated" rather than
+    // materialize a partition for a group that no longer exists.
+    state.engine.disallow_shard(shard);
+    if let Some(shards) = state.shards.as_ref() {
+        // The group is going away, so every "this log already knows the
+        // collection" claim is obsolete. If the shard is ensured again later,
+        // the first write must propose `AddCollection` to the new group.
+        shards.forget_ensured(shard);
+        if let Some(raft) = shards.remove(shard) {
+            let _ = raft.shutdown().await;
+        }
     }
     let _ = state.engine.drop_shard(shard);
     Ok(StatusCode::OK)

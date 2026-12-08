@@ -2,6 +2,7 @@ target/
 *.rs.bk
 .DS_Store
 rekha-data/
+certs/
 *.pdb
 logs/
 outputs/
@@ -9,3 +10,6 @@ outputs/
 # Local agent tooling config and REPL history (not project files).
 opencode.json
 .rekha_history
+tmp/
+.idea/
+lcov.info

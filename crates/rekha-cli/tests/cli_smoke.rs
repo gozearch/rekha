@@ -19,6 +19,12 @@ use serde_json::json;
 const KEY: &str = "smoke-key-0123456789abcdef0123456789";
 const COLLECTIONS: &str = "/api/v2/tenants/default_tenant/databases/default_database/collections";
 
+/// `free_port()` binds and releases a port, so two tests starting at the same
+/// time can be handed the same one. The four server tests are short; run them
+/// one at a time rather than turning a port race into a readiness timeout.
+static SERVER_TESTS: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 struct Server {
     child: Child,
     port: u16,
@@ -32,24 +38,62 @@ impl Drop for Server {
 }
 
 fn free_port() -> u16 {
-    // Bind and release: the CLI takes a port and cannot report one it chose.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.local_addr().expect("addr").port()
+    // The CLI takes a port and cannot report one it chose. Bind a concrete
+    // candidate instead of asking the OS for an ephemeral port: outgoing test
+    // connections draw from the ephemeral range, and a port released by
+    // `free_port` can be taken by one before the child binds. Keep a process-
+    // wide set so public and internal listeners cannot collide either.
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(30_000);
+    static ISSUED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    for _ in 0..2_000 {
+        let port = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if ISSUED.lock().expect("ports").contains(&port) {
+            continue;
+        }
+        let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => listener,
+            Err(_) => continue,
+        };
+        drop(listener);
+        if ISSUED.lock().expect("ports").insert(port) {
+            return port;
+        }
+    }
+    panic!("no free port in the test range");
+}
+
+fn test_stdio() -> Stdio {
+    if std::env::var("REKHA_TEST_LOGS").is_ok() {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    }
 }
 
 fn spawn(data_dir: &std::path::Path, port: u16) -> Server {
+    let key_path = data_dir.join("admin.key");
+    std::fs::write(&key_path, KEY).expect("write admin key");
+    let internal_port = free_port();
     let child = Command::new(env!("CARGO_BIN_EXE_rekha"))
-        .arg("serve")
+        .arg("init")
         .arg("--data-dir")
         .arg(data_dir)
-        .arg("--host")
-        .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
-        .env("REKHA_API_KEY", KEY)
-        .env("RUST_LOG", "warn")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .arg("--internal-port")
+        .arg(internal_port.to_string())
+        .arg("--admin-key-file")
+        .arg(&key_path)
+        .arg("--bootstrap-key-ttl")
+        .arg("0")
+        .env("REKHA_ADVERTISE_ADDR", format!("127.0.0.1:{internal_port}"))
+        .env(
+            "REKHA_LOG",
+            std::env::var("REKHA_TEST_RUST_LOG").unwrap_or_else(|_| "warn".into()),
+        )
+        .stdout(test_stdio())
+        .stderr(test_stdio())
         .spawn()
         .expect("spawn rekha");
     Server { child, port }
@@ -63,8 +107,9 @@ fn client() -> reqwest::Client {
 }
 
 async fn wait_ready(server: &Server) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let http = client();
+    let mut last = String::new();
     while Instant::now() < deadline {
         if let Ok(resp) = http
             .get(format!("http://127.0.0.1:{}/ready", server.port))
@@ -72,13 +117,18 @@ async fn wait_ready(server: &Server) {
             .send()
             .await
             && let Ok(body) = resp.text().await
-            && body.contains("\"ready\":true")
         {
-            return;
+            if body.contains("\"ready\":true") {
+                return;
+            }
+            last = body;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("server on port {} never became ready", server.port);
+    panic!(
+        "server on port {} never became ready; last readiness: {last}",
+        server.port
+    );
 }
 
 fn url(server: &Server, path: &str) -> String {
@@ -118,6 +168,7 @@ fn create_body(name: &str, dim: usize) -> serde_json::Value {
 /// The regression. A single-node server must store what it acknowledges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_node_stores_the_writes_it_acknowledges() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let server = spawn(dir.path(), free_port());
     wait_ready(&server).await;
@@ -152,6 +203,7 @@ async fn single_node_stores_the_writes_it_acknowledges() {
 /// A write must survive a restart, through whatever path the deployment uses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn single_node_write_survives_a_restart() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let port = free_port();
 
@@ -196,6 +248,7 @@ async fn single_node_write_survives_a_restart() {
 /// A kill is the case where there is no chance to flush anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_acknowledged_write_survives_sigkill() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let port = free_port();
 
@@ -252,15 +305,19 @@ fn a_public_metrics_listener_is_refused() {
     let dir = tempfile::tempdir().expect("tempdir");
     let port = free_port();
 
+    let key_path = dir.path().join("admin.key");
+    std::fs::write(&key_path, KEY).expect("write admin key");
+
     let output = Command::new(env!("CARGO_BIN_EXE_rekha"))
-        .arg("serve")
+        .arg("init")
         .arg("--data-dir")
         .arg(dir.path())
-        .arg("--host")
-        .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
-        .env("REKHA_API_KEY", KEY)
+        .arg("--admin-key-file")
+        .arg(&key_path)
+        .arg("--bootstrap-key-ttl")
+        .arg("0")
         .env("REKHA_METRICS_PORT", "9999")
         .env("REKHA_METRICS_HOST", "0.0.0.0")
         .env("RUST_LOG", "error")
@@ -276,4 +333,110 @@ fn a_public_metrics_listener_is_refused() {
         stderr.contains("REKHA_METRICS_HOST") && stderr.contains("loopback"),
         "the refusal must name the variable and the reason: {stderr}"
     );
+}
+
+/// A non-loopback IPv4 address of this host, if it has one.
+fn local_non_loopback_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:53").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// The supported `init` takes ports, not hosts, and a local-only node binds its
+/// internal listener to loopback rather than every interface.
+#[tokio::test]
+async fn init_needs_no_host_flags_and_binds_internal_to_loopback() {
+    let _serial = SERVER_TESTS.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let port = free_port();
+    let internal = free_port();
+    let key_path = dir.path().join("admin.key");
+    std::fs::write(&key_path, KEY).expect("write admin key");
+
+    let child = Command::new(env!("CARGO_BIN_EXE_rekha"))
+        .arg("init")
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--internal-port")
+        .arg(internal.to_string())
+        .arg("--admin-key-file")
+        .arg(&key_path)
+        .arg("--bootstrap-key-ttl")
+        .arg("0")
+        .env("REKHA_ADVERTISE_ADDR", format!("127.0.0.1:{internal}"))
+        .env(
+            "REKHA_LOG",
+            std::env::var("REKHA_TEST_RUST_LOG").unwrap_or_else(|_| "warn".into()),
+        )
+        .stdout(test_stdio())
+        .stderr(test_stdio())
+        .spawn()
+        .expect("spawn rekha");
+    let server = Server { child, port };
+    wait_ready(&server).await;
+
+    std::net::TcpStream::connect(("127.0.0.1", internal))
+        .expect("the internal listener must be reachable on loopback");
+
+    // If the bind were the wildcard address, the same port would answer on the
+    // host's routable address. Skipped where the host has no such address.
+    if let Some(ip) = local_non_loopback_ip() {
+        let refused = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::new(ip, internal),
+            Duration::from_millis(500),
+        );
+        assert!(
+            refused.is_err(),
+            "the internal listener must not be reachable on {ip}:{internal}"
+        );
+    }
+}
+
+/// Without TLS a non-loopback internal listener would be unauthenticated, so it
+/// is refused rather than exposed.
+#[test]
+fn a_non_loopback_plaintext_internal_listener_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let key_path = dir.path().join("admin.key");
+    std::fs::write(&key_path, KEY).expect("write admin key");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_rekha"))
+        .arg("init")
+        .arg("--data-dir")
+        .arg(dir.path())
+        .arg("--port")
+        .arg(free_port().to_string())
+        .arg("--internal-port")
+        .arg(free_port().to_string())
+        .arg("--admin-key-file")
+        .arg(&key_path)
+        .arg("--bootstrap-key-ttl")
+        .arg("0")
+        .env("REKHA_ADVERTISE_ADDR", "192.0.2.1")
+        .env("RUST_LOG", "error")
+        .output()
+        .expect("run rekha");
+
+    assert!(!output.status.success(), "the node started without TLS");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("REKHA_ADVERTISE_ADDR") && stderr.contains("TLS"),
+        "the refusal must name the override and the missing TLS identity: {stderr}"
+    );
+}
+
+/// The removed flags must not come back through help text.
+#[test]
+fn init_help_has_no_host_flags_or_cluster_secret() {
+    let output = Command::new(env!("CARGO_BIN_EXE_rekha"))
+        .args(["init", "--help"])
+        .output()
+        .expect("run rekha init --help");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(!text.contains("--host"), "{text}");
+    assert!(!text.contains("--internal-host"), "{text}");
+    assert!(!text.contains("REKHA_CLUSTER_SECRET"), "{text}");
 }

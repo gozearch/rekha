@@ -33,7 +33,9 @@ pub use raft_types::{BatchResponse, ClusterOperation, NodeInfo, RaftTypeConfig};
 pub use redb_log_store::RedbLogStore;
 pub use shard::ShardCluster;
 pub use snapshot_store::{SnapshotStore, SnapshotStoreError, StoredSnapshot};
-pub use state_machine::{ClusterStateMachine, EngineSnapshotProvider, GroupRole};
+pub use state_machine::{
+    ApplyFailure, ApplyFailureState, ClusterStateMachine, EngineSnapshotProvider, GroupRole,
+};
 
 #[cfg(test)]
 mod tests {

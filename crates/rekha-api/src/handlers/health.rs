@@ -69,13 +69,14 @@ pub(crate) async fn ready_handler(
 
     // A node that could not apply a committed entry has diverged from the log
     // it claims to have. It must not serve, whatever else it thinks.
-    if state.apply_failure.load(Ordering::SeqCst) {
+    if state.apply_failure.is_failed() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({
                 "ready": false,
                 "error": "a committed log entry could not be applied; this node is diverged \
                           and must be restarted or rebuilt from a snapshot",
+                "apply_failure": state.apply_failure.detail(),
                 "cluster": cluster_info,
             })),
         );

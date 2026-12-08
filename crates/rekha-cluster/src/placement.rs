@@ -97,7 +97,11 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Placement {
     shard_count: u32,
-    replication_factor: usize,
+    /// The replication factor the cluster was configured with. It is not
+    /// clamped to the current voter count: a one-node cluster started with 3
+    /// must expand to 3 replicas as nodes join, and a clamped value would pin
+    /// it at 1 forever.
+    requested_replication_factor: usize,
     /// Sorted, deduplicated. Sorting makes every derived order deterministic.
     voters: Vec<u64>,
     /// `owners[shard]`, highest rendezvous score first. `shards x R` node ids,
@@ -146,7 +150,8 @@ impl Placement {
         if voters.is_empty() {
             return Err(PlacementError::NoVoters);
         }
-        let replication_factor = replication_factor.min(voters.len());
+        let requested_replication_factor = replication_factor;
+        let effective_replication_factor = replication_factor.min(voters.len());
 
         let owners = (0..shard_count)
             .map(|shard| {
@@ -160,7 +165,7 @@ impl Placement {
                 scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
                 let owners: Vec<u64> = scored
                     .into_iter()
-                    .take(replication_factor)
+                    .take(effective_replication_factor)
                     .map(|(_, node)| node)
                     .collect();
                 owners.into_boxed_slice()
@@ -170,7 +175,7 @@ impl Placement {
 
         Ok(Self {
             shard_count,
-            replication_factor,
+            requested_replication_factor,
             voters,
             owners,
         })
@@ -210,13 +215,18 @@ impl Placement {
 
         let voters: std::collections::HashSet<u64> = derived.voters.iter().copied().collect();
         for (shard, set) in owners.iter().enumerate() {
-            if set.len() != expected {
+            // A growing cluster can legitimately have fewer owners than the
+            // requested replication factor: the rebalancer expands each shard
+            // after the new replica catches up. What is never valid is an empty
+            // owner set or more owners than the factor allows.
+            if set.is_empty() || set.len() > expected {
                 return Err(PlacementError::BadOwners {
                     detail: format!(
-                        "shard {shard} has {} owners; replication factor {} (clamped to {} \
-                         voters) requires {expected}",
+                        "shard {shard} has {} owners; replication factor {} (effective {} \
+                         over {} voters) allows 1..={expected}",
                         set.len(),
                         replication_factor,
+                        expected,
                         derived.voters.len()
                     ),
                 });
@@ -238,7 +248,7 @@ impl Placement {
 
         Ok(Self {
             shard_count: derived.shard_count,
-            replication_factor: derived.replication_factor,
+            requested_replication_factor: derived.requested_replication_factor,
             voters: derived.voters,
             owners: owners
                 .into_iter()
@@ -260,7 +270,7 @@ impl Placement {
     ) -> Result<Self, PlacementError> {
         Self::from_owners(
             self.shard_count,
-            self.replication_factor,
+            self.requested_replication_factor,
             voters,
             self.owner_table(),
         )
@@ -285,7 +295,7 @@ impl Placement {
         }
         Self::from_owners(
             self.shard_count,
-            self.replication_factor,
+            self.requested_replication_factor,
             self.voters.iter().copied(),
             table,
         )
@@ -301,7 +311,7 @@ impl Placement {
         ));
         let config = PlacementConfig {
             shard_count: self.shard_count(),
-            replication_factor: self.replication_factor(),
+            replication_factor: self.requested_replication_factor(),
             voters: self.voters().to_vec(),
             owners: Some(self.owner_table()),
         };
@@ -428,9 +438,16 @@ impl Placement {
         self.shard_count
     }
 
-    /// The effective replication factor (already clamped to the voter count).
+    /// The effective replication factor: the requested factor clamped to the
+    /// current voter count.
     pub fn replication_factor(&self) -> usize {
-        self.replication_factor
+        self.requested_replication_factor.min(self.voters.len())
+    }
+
+    /// The replication factor this cluster was configured with, before clamping
+    /// to the voter count.
+    pub fn requested_replication_factor(&self) -> usize {
+        self.requested_replication_factor
     }
 
     /// Every voter, ascending.
@@ -596,9 +613,6 @@ impl Placement {
                 source,
             })?;
 
-        if voters.is_empty() {
-            return Err(PlacementOpenError::NoTopology { path });
-        }
         if requested_shards != 0 && requested_shards != config.shard_count {
             return Err(PlacementOpenError::ShardsDiffer {
                 requested: requested_shards,
@@ -611,15 +625,20 @@ impl Placement {
                 persisted: config.replication_factor,
             });
         }
-        let mut configured = voters.to_vec();
-        configured.sort_unstable();
-        configured.dedup();
-        let is_superset = configured.iter().all(|v| config.voters.contains(v));
-        if configured != config.voters && !is_superset {
-            return Err(PlacementOpenError::VotersDiffer {
-                configured,
-                persisted: config.voters,
-            });
+        // An empty seed is the normal restart path: the document is the
+        // authority and no flag is required. When a seed is supplied it must be
+        // consistent with the document.
+        if !voters.is_empty() {
+            let mut configured = voters.to_vec();
+            configured.sort_unstable();
+            configured.dedup();
+            let is_superset = configured.iter().all(|v| config.voters.contains(v));
+            if configured != config.voters && !is_superset {
+                return Err(PlacementOpenError::VotersDiffer {
+                    configured,
+                    persisted: config.voters,
+                });
+            }
         }
 
         let placement = match config.owners {
@@ -661,7 +680,7 @@ impl Placement {
 
         let config = PlacementConfig {
             shard_count: placement.shard_count(),
-            replication_factor: placement.replication_factor(),
+            replication_factor: placement.requested_replication_factor(),
             voters: placement.voters().to_vec(),
             owners: Some(placement.owner_table()),
         };
@@ -972,15 +991,26 @@ mod placement_config_tests {
     }
 
     #[test]
-    fn an_owner_table_with_the_wrong_replica_count_is_refused() {
+    fn an_owner_table_with_fewer_replicas_is_allowed_for_growth() {
         let derived = Placement::new(4, 2, VOTERS).expect("placement");
         let mut owners = derived.owner_table();
-        owners[2].pop(); // one replica instead of two
+        owners[2].pop(); // one replica instead of two, as during a rebalance
+        let grown = Placement::from_owners(4, 2, VOTERS, owners)
+            .expect("a growing cluster may have fewer owners than the requested factor");
+        assert_eq!(grown.owners(ShardId(2)).len(), 1);
+    }
+
+    #[test]
+    fn an_owner_table_with_more_replicas_than_the_factor_is_refused() {
+        let derived = Placement::new(4, 2, VOTERS).expect("placement");
+        let mut owners = derived.owner_table();
+        let extra = owners[2][0];
+        owners[2].push(extra);
         let error = Placement::from_owners(4, 2, VOTERS, owners)
-            .expect_err("a shard with fewer replicas must be refused");
+            .expect_err("more owners than the replication factor must be refused");
         assert!(
-            error.to_string().contains("requires 2"),
-            "error must name the requirement: {error}"
+            error.to_string().contains("allows"),
+            "error must name the limit: {error}"
         );
     }
 
@@ -1036,18 +1066,18 @@ mod placement_config_tests {
         assert_eq!(before, after, "a refused start must not rewrite placement");
     }
 
-    /// A clustered data directory started with no topology would open every
-    /// collection as a single node, which is a silent lie about replication.
+    /// A clustered data directory must restart without a topology flag: the
+    /// persisted document is the authority.
     #[test]
-    fn a_cluster_directory_without_a_topology_is_refused() {
+    fn a_cluster_directory_loads_without_a_topology_flag() {
         let dir = tempfile::tempdir().expect("tempdir");
         Placement::open(dir.path(), 16, 3, &VOTERS)
             .expect("open")
             .expect("placement");
-        assert!(matches!(
-            Placement::open(dir.path(), 16, 3, &[]),
-            Err(PlacementOpenError::NoTopology { .. })
-        ));
+        let opened = Placement::open(dir.path(), 16, 3, &[])
+            .expect("restart without --peers")
+            .expect("placement");
+        assert_eq!(opened.voters(), VOTERS);
     }
 
     /// Single-node mode: no directory to be wrong about, so no document.

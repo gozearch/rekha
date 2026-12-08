@@ -403,7 +403,7 @@ impl Collection {
     pub(crate) fn open(
         id: &Uuid,
         shard: Option<rekha_core::cluster::ShardId>,
-        config: CollectionConfig,
+        mut config: CollectionConfig,
         wal_dir: &Path,
         epoch: Epoch,
         fsync: bool,
@@ -421,6 +421,18 @@ impl Collection {
         // checkpoint already covered them.
         let inspection = Wal::inspect_named(wal_dir, &stem)?;
         let load = Self::read_generation(&checkpoint_dir, &config);
+
+        // A follower's catalog row may not carry the dimension the leader
+        // inferred from the first write; the replicated collection-created
+        // entry can predate that inference. The checkpoint holds the vectors,
+        // so its dimension is authoritative when the catalog has none. Without
+        // this, a restart builds a zero-dimensional index and refuses the
+        // stored vectors with `dimension mismatch: index is 0`.
+        if config.dimension == 0
+            && let CheckpointLoad::Loaded(generation) = &load
+        {
+            config.dimension = generation.meta.dimension;
+        }
 
         // Decide, from all the evidence together, how the log may be treated and
         // where replay must resume.
@@ -454,6 +466,20 @@ impl Collection {
         }
         // Re-apply the flush policy so a reopened collection behaves like the
         // pre-crash one (its buffer is drained up to batch_size).
+        //
+        // A follower whose catalog row still says dimension 0 may have WAL
+        // records written with the leader's inferred width and no checkpoint to
+        // consult. Adopt the width from the replayed records before building
+        // the index; otherwise the first flush fails with `index is 0, got N`.
+        if coll.config.dimension == 0
+            && let Some(dimension) = coll
+                .records
+                .values()
+                .find_map(|record| record.embedding.as_ref().map(|embedding| embedding.len()))
+                .filter(|dimension| *dimension > 0)
+        {
+            coll.adopt_dimension(dimension)?;
+        }
         coll.flush_if_needed()?;
         Ok(coll)
     }

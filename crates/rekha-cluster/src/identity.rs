@@ -107,7 +107,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// One member of the cluster.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Peer {
     pub node_id: u64,
     pub addr: String,
@@ -235,7 +235,55 @@ impl PeerDirectory {
         let replacement: BTreeMap<u64, String> = peers.into_iter().collect();
         *self.peers.write() = replacement;
     }
+
+    /// Every peer, sorted by id.
+    pub fn to_vec(&self) -> Vec<Peer> {
+        self.peers
+            .read()
+            .iter()
+            .map(|(&node_id, addr)| Peer {
+                node_id,
+                addr: addr.clone(),
+            })
+            .collect()
+    }
+
+    /// Persist the address book beside `placement.json`.
+    ///
+    /// Without this, a node restarted with no flags has no way to reach its
+    /// peers until it has replayed every `AddNode` entry; after a purge those
+    /// entries are gone, and the node cannot campaign.
+    pub fn save(&self, dir: &Path) -> std::io::Result<()> {
+        let path = dir.join(PEERS_FILE);
+        let tmp = dir.join(format!(".{PEERS_FILE}.tmp.{}", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(&self.to_vec())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        sync_dir(dir)?;
+        Ok(())
+    }
+
+    /// Load a persisted address book. A missing file is an empty directory.
+    pub fn load(dir: &Path) -> std::io::Result<Self> {
+        let path = dir.join(PEERS_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        let peers: Vec<Peer> = serde_json::from_slice(&bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        Ok(Self::new(&peers))
+    }
 }
+
+/// File name for the persisted address book.
+pub const PEERS_FILE: &str = "peers.json";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdentityError {

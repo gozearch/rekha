@@ -1,5 +1,4 @@
 use crate::prelude::*;
-use crate::*;
 
 /// One learner's catch-up position, for `membership` output.
 ///
@@ -101,12 +100,59 @@ pub(crate) fn last_promotion_for(
     }
 }
 
+/// One voter's row in the membership response.
+///
+/// `matched_index` is `None` when the connected node cannot observe replication
+/// for that peer (it is not the leader), and `lag` is then `null` too. A null is
+/// not zero: the UI and the REPL must not read "unknown" as "caught up".
+pub(crate) fn voter_detail(
+    node: u64,
+    matched_index: Option<u64>,
+    last_log_index: u64,
+    leader: Option<u64>,
+    local: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "node": node,
+        "matched_index": matched_index,
+        "lag": matched_index.map(|matched| last_log_index.saturating_sub(matched)),
+        "is_leader": leader == Some(node),
+        "is_local": node == local,
+    })
+}
+
 pub(crate) async fn raft_membership(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let raft = state.raft.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let metrics = raft.metrics().borrow().clone();
     let (voters, learner_matched, last_log_index) = group_learners(&metrics);
+    // Each voter's replication position. `replication` is `Some` only on the
+    // leader, so a follower reports nulls and `replication_known: false`
+    // rather than pretending an unknown peer is caught up.
+    let replication_known = metrics.replication.is_some();
+    let voters_detail: Vec<serde_json::Value> = voters
+        .iter()
+        .map(|&node| {
+            let matched_index = if !replication_known {
+                // A follower has no per-peer replication table. Reporting its
+                // own last log index here would look like evidence of catch-up
+                // that this node cannot actually observe.
+                None
+            } else if node == metrics.id {
+                metrics.last_log_index
+            } else {
+                rekha_cluster::replication_matched(&metrics, &node)
+            };
+            voter_detail(
+                node,
+                matched_index,
+                last_log_index,
+                metrics.current_leader,
+                metrics.id,
+            )
+        })
+        .collect();
     // Per-shard leadership, so an operator can see which group is electing
     // without reading logs. `None` while a group has no leader, never a
     // default id.
@@ -129,6 +175,12 @@ pub(crate) async fn raft_membership(
         last_log_index,
         last_promotion_for(state.shards.as_ref(), "metadata"),
     );
+    body["node_id"] = serde_json::json!(metrics.id);
+    body["term"] = serde_json::json!(metrics.current_term);
+    body["last_log_index"] = serde_json::json!(last_log_index);
+    body["applied_index"] = serde_json::json!(metrics.last_applied.map(|log_id| log_id.index));
+    body["replication_known"] = serde_json::json!(replication_known);
+    body["voters_detail"] = serde_json::json!(voters_detail);
     body["leader"] = serde_json::json!(metrics.current_leader);
     body["state"] = serde_json::json!(format!("{:?}", metrics.state));
     body["shards"] = serde_json::json!(shards);
@@ -246,15 +298,12 @@ pub(crate) async fn forward_admin(
         return None;
     }
     let url = state.peers.url(leader)?;
-    let mut request = state
+    let request = state
         .http
         .post(format!("{url}{path}"))
         .timeout(std::time::Duration::from_secs(15))
         .header(ADMIN_HOPS, (hops + 1).to_string())
         .json(body);
-    if let Some(secret) = state.cluster_secret.as_ref() {
-        request = request.header(leadership::SECRET_HEADER, secret.as_str());
-    }
     let response = request.send().await.ok()?;
     let status = response.status();
     if status.is_success() {
@@ -279,7 +328,7 @@ pub(crate) async fn raft_placement(
     let placement = shards.placement();
     Ok(Json(serde_json::json!({
         "shard_count": placement.shard_count(),
-        "replication_factor": placement.replication_factor(),
+        "replication_factor": placement.requested_replication_factor(),
         "voters": placement.voters(),
     })))
 }
@@ -302,6 +351,168 @@ pub(crate) async fn raft_placement(
 /// takes — and forever if the learner is unreachable. The entry that admits it
 /// is committed before this returns; `/ready` and the replication metrics are
 /// where catch-up progress belongs.
+/// Forward a join request and return the leader's JSON body.
+///
+/// `forward_admin` returns only a status, which is enough for add/remove but
+/// not for join: the caller needs the assigned id and placement.
+async fn forward_join(
+    state: &AppState,
+    leader: u64,
+    body: &serde_json::Value,
+    hops: u8,
+) -> Option<Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)>> {
+    if state.raft.as_ref()?.metrics().borrow().id == leader {
+        return None;
+    }
+    let url = state.peers.url(leader)?;
+    let request = state
+        .http
+        .post(format!("{url}/internal/cluster/join"))
+        .timeout(std::time::Duration::from_secs(15))
+        .header(ADMIN_HOPS, (hops + 1).to_string())
+        .json(body);
+    let response = request.send().await.ok()?;
+    let status = response.status();
+    let value = response
+        .json::<serde_json::Value>()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"error": "unreadable join response"}));
+    if status.is_success() {
+        Some(Ok(Json(value)))
+    } else {
+        Some(Err((status, Json(value))))
+    }
+}
+
+/// Admit a node that called `rekha join`.
+///
+/// This is the one-command join: the caller provides its advertised internal
+/// address, the metadata leader assigns an id if none was requested, records
+/// the address, and admits the node as a learner. The response carries the
+/// placement so the joining process can persist it before it starts serving.
+pub(crate) async fn raft_join(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let hops = admin_hops(&headers);
+    if hops >= MAX_ADMIN_HOPS {
+        return Err(too_many_admin_hops());
+    }
+    let addr = req["addr"]
+        .as_str()
+        .map(str::trim)
+        .filter(|addr| !addr.is_empty())
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "addr is required: it is how the cluster reaches this node"
+            })),
+        ))?
+        .to_owned();
+    let requested = req["node_id"].as_u64().unwrap_or(0);
+
+    let raft = state.raft.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": "no metadata group"})),
+    ))?;
+
+    // A follower cannot admit anyone. Forward once, with the same body.
+    let metrics = raft.metrics().borrow().clone();
+    if !metrics.state.is_leader() {
+        if let Some(leader) = metrics.current_leader
+            && let Some(response) = forward_join(&state, leader, &req, hops).await
+        {
+            return response;
+        }
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": "no metadata leader is reachable"})),
+        ));
+    }
+
+    // Serialise id assignment and admission. Two joiners that arrive together
+    // otherwise both read the same `max_known` and are assigned the same id.
+    let _join = state.join_lock.lock().await;
+
+    // Same address already known: this is a retry, and the id it was given is
+    // the answer. This makes a lost response idempotent.
+    let existing = state
+        .peers
+        .ids()
+        .into_iter()
+        .find(|id| state.peers.addr(*id).as_deref() == Some(addr.as_str()));
+    let max_known = state.peers.ids().into_iter().max().unwrap_or(0);
+    let node_id = existing.unwrap_or_else(|| {
+        if requested == 0 {
+            max_known.saturating_add(1)
+        } else {
+            requested
+        }
+    });
+
+    if state.peers.addr(node_id).as_deref() != Some(addr.as_str())
+        && let Err(e) = raft
+            .client_write(ClusterOperation::AddNode {
+                node_id,
+                addr: addr.clone(),
+            })
+            .await
+    {
+        if let Some(leader) = leader_of(&e)
+            && let Some(response) = forward_join(&state, leader, &req, hops).await
+        {
+            return response;
+        }
+        return Err(membership_write_error(
+            e,
+            "recording the joining node's address",
+        ));
+    }
+
+    if let Err(e) = raft.add_learner(node_id, node_id, false).await {
+        let text = e.to_string();
+        let already = text.contains("AlreadyExists")
+            || text.contains("already exists")
+            || text.to_ascii_lowercase().contains("already a voter");
+        if !already {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("node {node_id} was admitted but could not be added as a learner: {e}")
+                })),
+            ));
+        }
+    }
+
+    let shards = state.shards.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": "this node has no placement"})),
+    ))?;
+    let placement = shards.placement();
+    let nodes: Vec<serde_json::Value> = state
+        .peers
+        .ids()
+        .into_iter()
+        .map(|id| {
+            serde_json::json!({
+                "node_id": id,
+                "addr": state.peers.addr(id),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "node_id": node_id,
+        "placement": {
+            "shard_count": placement.shard_count(),
+            "replication_factor": placement.requested_replication_factor(),
+            "voters": placement.voters(),
+            "owners": placement.owner_table(),
+        },
+        "nodes": nodes,
+    })))
+}
+
 pub(crate) async fn raft_add_learner(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
@@ -423,4 +634,28 @@ pub(crate) async fn raft_remove_member(
         ));
     }
     Ok(StatusCode::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::voter_detail;
+
+    #[test]
+    fn a_voter_with_no_observation_reports_null_lag_not_zero() {
+        let row = voter_detail(2, None, 42, Some(1), 3);
+        assert_eq!(row["node"], 2);
+        assert!(row["matched_index"].is_null());
+        assert!(row["lag"].is_null());
+        assert_eq!(row["is_leader"], false);
+        assert_eq!(row["is_local"], false);
+    }
+
+    #[test]
+    fn a_voter_with_an_observed_index_reports_its_distance() {
+        let row = voter_detail(3, Some(40), 42, Some(3), 3);
+        assert_eq!(row["matched_index"], 40);
+        assert_eq!(row["lag"], 2);
+        assert_eq!(row["is_leader"], true);
+        assert_eq!(row["is_local"], true);
+    }
 }

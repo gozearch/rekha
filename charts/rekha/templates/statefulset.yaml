@@ -45,12 +45,8 @@ spec:
           env:
             - name: REKHA_DATA_DIR
               value: /data
-            - name: REKHA_HOST
-              value: "0.0.0.0"
             - name: REKHA_PORT
               value: {{ .Values.ports.http | quote }}
-            - name: REKHA_INTERNAL_HOST
-              value: "0.0.0.0"
             - name: REKHA_INTERNAL_PORT
               value: {{ .Values.ports.internal | quote }}
             - name: REKHA_SHARDS
@@ -67,16 +63,15 @@ spec:
               value: {{ .Values.cluster.electionMaxMs | quote }}
             - name: REKHA_SNAPSHOT_EVERY_N_LOGS
               value: {{ .Values.cluster.snapshotEveryNLogs | quote }}
+            - name: REKHA_LOG
+              value: "info,openraft=warn"
+            - name: REKHA_LOG_FORMAT
+              value: "json"
             - name: REKHA_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "rekha.secretName" . }}
                   key: REKHA_API_KEY
-            - name: REKHA_CLUSTER_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "rekha.secretName" . }}
-                  key: REKHA_CLUSTER_SECRET
             {{- if or .Values.auth.keyPepper .Values.auth.existingSecret }}
             - name: REKHA_KEY_PEPPER
               valueFrom:
@@ -96,6 +91,7 @@ spec:
             httpGet:
               path: /health
               port: http
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 5
             timeoutSeconds: 3
@@ -104,6 +100,7 @@ spec:
             httpGet:
               path: /health
               port: http
+              scheme: HTTPS
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
@@ -111,6 +108,7 @@ spec:
             httpGet:
               path: /ready
               port: http
+              scheme: HTTPS
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 3
@@ -122,6 +120,9 @@ spec:
             - name: scripts
               mountPath: /scripts
               readOnly: true
+            - name: tls
+              mountPath: /etc/rekha/tls
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -129,6 +130,10 @@ spec:
           configMap:
             name: {{ include "rekha.fullname" . }}-scripts
             defaultMode: 0755
+        - name: tls
+          secret:
+            secretName: {{ required "tls.existingSecret is required: inter-node traffic uses mutual TLS" .Values.tls.existingSecret }}
+            defaultMode: 0400
         - name: tmp
           emptyDir: {}
         {{- if not .Values.persistence.enabled }}

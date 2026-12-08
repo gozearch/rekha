@@ -50,8 +50,6 @@ pub const HOPS_HEADER: &str = "x-rekha-hops";
 /// One hop to reach a replica, one to reach that shard's leader, and one spare
 /// for leadership moving between the check and the message.
 const MAX_FORWARD_HOPS: u8 = 3;
-/// Header carrying the shared cluster secret, as the internal listener expects.
-pub const SECRET_HEADER: &str = "x-rekha-cluster-secret";
 /// Tells a client which node leads, so a retry can be directed.
 pub const LEADER_HEADER: &str = "x-rekha-leader";
 
@@ -254,11 +252,29 @@ pub async fn require_leader(
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
 
-    // No consensus at all: nothing to route to.
-    if state.raft.is_none() {
+    if path.starts_with("/internal/") || path == "/health" || path == "/ready" {
         return next.run(request).await;
     }
-    if path.starts_with("/internal/") || path == "/health" || path == "/ready" {
+
+    // A node that could not apply a committed entry must not answer anything
+    // that could return data. `/ready` reports the structured reason; every
+    // other route stops here, including reads and writes that would otherwise
+    // be routed to a healthy-looking shard.
+    if state.apply_failure.is_failed() {
+        let detail = state.apply_failure.detail();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(serde_json::json!({
+                "error": "this node could not apply a committed log entry; it is not serving data",
+                "apply_failure": detail,
+            })),
+        )
+            .into_response();
+    }
+
+    // No consensus at all: nothing to route to.
+    if state.raft.is_none() {
         return next.run(request).await;
     }
 
@@ -625,9 +641,6 @@ async fn send_forward(
     outbound = outbound.header(HOPS_HEADER, next_hop.to_string());
     if let Some(leader) = leader_hint {
         outbound = outbound.header(LEADER_HEADER, leader.to_string());
-    }
-    if let Some(secret) = state.cluster_secret.as_deref() {
-        outbound = outbound.header(SECRET_HEADER, secret);
     }
 
     let response = outbound.send().await?;

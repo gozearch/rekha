@@ -40,17 +40,21 @@ cluster:
 auth:
   # Name of an existing Secret containing keys:
   #   - REKHA_API_KEY
-  #   - REKHA_CLUSTER_SECRET
   #   - REKHA_KEY_PEPPER (optional)
   existingSecret: ""
   # Explicit API key (minimum 32 characters).
   # If left empty and existingSecret is empty, a random 32-byte key is generated during helm install.
   apiKey: ""
-  # Explicit cluster secret for inter-node Raft communication (minimum 32 bytes).
-  # If left empty and existingSecret is empty, a random 32-byte secret is generated during helm install.
-  clusterSecret: ""
   # Optional pepper for hashing API tokens.
   keyPepper: ""
+
+# Inter-node mutual TLS. Every node presents cert.pem and verifies peers against
+# ca.pem. The certificate must cover the headless service names
+# (`<release>-<name>-N.<headless>.<namespace>.svc.cluster.local`) and the pod
+# names used as advertised addresses.
+tls:
+  # Secret containing ca.pem, cert.pem and key.pem. Required.
+  existingSecret: ""
 
 # Listener ports
 ports:
